@@ -20,6 +20,14 @@ System packages needed on Arch/CachyOS:
 sudo pacman -S rust gtk3 gtk-layer-shell
 ```
 
+Optional runtime packages (LCT degrades gracefully without them):
+
+- `pipewire-alsa` or `pulseaudio-alsa` — alarm sound playback via `pw-play` / `paplay`
+- `libcanberra` — alarm sound fallback via `canberra-gtk-play`
+- `qdbusqt6` — KDE Plasma screen lock integration (primary)
+- `qdbusqt5` — KDE Plasma screen lock fallback
+- `logind` — session lock detection fallback
+
 The overlay currently targets the installed GTK3 layer-shell stack (`gtk-layer-shell`). When CachyOS ships GTK4 layer-shell by default, the overlay can move to `gtk4-layer-shell`.
 
 ```bash
