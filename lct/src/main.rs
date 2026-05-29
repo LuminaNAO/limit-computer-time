@@ -99,6 +99,8 @@ impl Default for LockConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct State {
     date: NaiveDate,
+    #[serde(default)]
+    daily_budget_seconds: u64,
     remaining_seconds: u64,
     expired: bool,
     locked: bool,
@@ -110,6 +112,7 @@ impl State {
     fn fresh(config: &Config, date: NaiveDate) -> Self {
         Self {
             date,
+            daily_budget_seconds: config.daily_seconds(),
             remaining_seconds: config.daily_seconds(),
             expired: false,
             locked: false,
@@ -156,13 +159,14 @@ fn main() -> Result<()> {
     let paths = Paths::new()?;
     fs::create_dir_all(&paths.config_dir).context("failed to create config directory")?;
 
-    let config = load_config(&paths.config_path)?;
+    let mut config = load_config(&paths.config_path)?;
     let today = Local::now().date_naive();
     let mut state = load_state(&paths.state_path).unwrap_or_else(|| State::fresh(&config, today));
 
     if state.date != today {
         state = State::fresh(&config, today);
     }
+    apply_budget_change(&mut state, &config);
 
     write_state(&paths.state_path, &state)?;
 
@@ -172,12 +176,14 @@ fn main() -> Result<()> {
     let mut was_locked = is_screen_locked();
 
     loop {
+        config = load_config(&paths.config_path)?;
         let now_date = Local::now().date_naive();
         if state.date != now_date {
             state = State::fresh(&config, now_date);
             cue_state.reset();
             grace_deadline = None;
         }
+        apply_budget_change(&mut state, &config);
 
         let locked = is_screen_locked();
         let now = Instant::now();
@@ -208,6 +214,19 @@ fn main() -> Result<()> {
         was_locked = locked;
         thread::sleep(Duration::from_secs(1));
     }
+}
+
+fn apply_budget_change(state: &mut State, config: &Config) {
+    let budget_seconds = config.daily_seconds();
+    if state.daily_budget_seconds == budget_seconds {
+        return;
+    }
+
+    state.daily_budget_seconds = budget_seconds;
+    state.remaining_seconds = budget_seconds;
+    state.expired = false;
+    state.grace_remaining_seconds = 0;
+    state.message = "budget updated".to_string();
 }
 
 fn handle_expired(
@@ -465,5 +484,22 @@ mod tests {
     fn normal_tick_counts_at_least_one_second() {
         assert_eq!(elapsed_seconds_for_timer(Duration::from_millis(200)), 1);
         assert_eq!(elapsed_seconds_for_timer(Duration::from_secs(2)), 2);
+    }
+
+    #[test]
+    fn budget_change_resets_remaining_time() {
+        let date = NaiveDate::from_ymd_opt(2026, 5, 28).unwrap();
+        let old_config = Config::default();
+        let mut state = State::fresh(&old_config, date);
+
+        let mut new_config = Config::default();
+        new_config.time.daily_hours = 0;
+        new_config.time.daily_minutes = 5;
+
+        apply_budget_change(&mut state, &new_config);
+
+        assert_eq!(state.daily_budget_seconds, 5 * 60);
+        assert_eq!(state.remaining_seconds, 5 * 60);
+        assert!(!state.expired);
     }
 }

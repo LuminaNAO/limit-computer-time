@@ -478,7 +478,12 @@ fn stop_overlay_now() -> Result<()> {
         .parse::<u32>()
     {
         if process_is_running(pid) {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
+            let _ = Command::new("kill")
+                .arg(pid.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
 
