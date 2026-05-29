@@ -10,7 +10,7 @@ License: AGPL-3.0-or-later.
 
 - `lct`: the user service daemon. Owns the timer, state persistence, lock detection, audio cues, and relock grace policy.
 - `timer-overlay`: a GTK layer-shell overlay that reads daemon state from disk and renders the countdown.
-- `limit-computer-time-tui`: an SSH-friendly terminal configurator and installer for the per-user systemd service plus the Plasma/XDG overlay autostart entry.
+- `limit-computer-time-tui`: an SSH-friendly terminal configurator and installer for the per-user systemd service, Plasma/XDG overlay autostart entry, and optional KDE lock-screen timer integration.
 
 ## Build
 
@@ -136,3 +136,16 @@ The overlay can still run standalone for visual testing:
 ```bash
 timer-overlay --mode countdown --duration 300 --position bottom-right
 ```
+
+## KDE Lock Screen Timer
+
+Normal Wayland clients cannot draw over KDE's lock screen. The clean integration path is a KDE lock-screen QML component, installed through the TUI with `Install/update lock screen timer`.
+
+The installer:
+
+- copies the current Plasma look-and-feel package into `~/.local/share/plasma/look-and-feel/org.lct.lockscreen.desktop`
+- adds `LctTimer.qml` to the copied lock-screen QML
+- injects the timer into the copied `LockScreenUi.qml`
+- applies the generated package with `lookandfeeltool` when available
+
+This does not modify files under `/usr/share`. If applying the package fails, select `Limit Computer Time Lock Screen` manually in KDE System Settings > Appearance > Global Theme. Use `Remove lock screen timer` in the TUI to delete the generated package.

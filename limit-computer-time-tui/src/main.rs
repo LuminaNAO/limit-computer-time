@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
@@ -11,6 +11,9 @@ const CONFIG_FILE: &str = "config.toml";
 const SERVICE_NAME: &str = "lct.service";
 const OVERLAY_DESKTOP_FILE: &str = "lct-overlay.desktop";
 const OVERLAY_PID_FILE: &str = "overlay.pid";
+const LCT_LOCKSCREEN_PACKAGE: &str = "org.lct.lockscreen.desktop";
+const LCT_LOCKSCREEN_NAME: &str = "Limit Computer Time Lock Screen";
+const PREVIOUS_LOCKSCREEN_PACKAGE_FILE: &str = "previous-lockscreen-package";
 const MAX_DAILY_MINUTES: u64 = 24 * 60;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -106,6 +109,8 @@ fn main() -> Result<()> {
             "Enable/disable audio cues",
             "Test audio now",
             "Test lock now",
+            "Install/update lock screen timer",
+            "Remove lock screen timer",
             "Set expired unlock grace period",
             "Enable/disable autostart service",
             "Start service now",
@@ -126,11 +131,13 @@ fn main() -> Result<()> {
             3 => toggle_audio(&mut cfg)?,
             4 => test_audio()?,
             5 => test_lock()?,
-            6 => set_grace_period(&mut cfg)?,
-            7 => toggle_autostart()?,
-            8 => start_service()?,
-            9 => stop_service()?,
-            10 => {
+            6 => install_lock_screen_timer()?,
+            7 => remove_lock_screen_timer()?,
+            8 => set_grace_period(&mut cfg)?,
+            9 => toggle_autostart()?,
+            10 => start_service()?,
+            11 => stop_service()?,
+            12 => {
                 println!("Goodbye!");
                 break;
             }
@@ -253,6 +260,90 @@ fn test_lock() -> Result<()> {
         println!("Lock command failed. Tried qdbus6, qdbus, and loginctl.");
     }
 
+    Ok(())
+}
+
+fn install_lock_screen_timer() -> Result<()> {
+    let previous_package =
+        active_non_lct_look_and_feel_package().or_else(read_previous_lockscreen_package);
+    let source_package = find_source_look_and_feel_package()
+        .context("Could not find an installed Plasma look-and-feel package to extend")?;
+    let target_package = lockscreen_package_dir();
+
+    if target_package.exists() {
+        fs::remove_dir_all(&target_package).with_context(|| {
+            format!(
+                "Failed to remove old lock screen package at {}",
+                target_package.display()
+            )
+        })?;
+    }
+
+    copy_dir_all(&source_package, &target_package).with_context(|| {
+        format!(
+            "Failed to copy Plasma look-and-feel package from {}",
+            source_package.display()
+        )
+    })?;
+
+    let lockscreen_dir = target_package.join("contents").join("lockscreen");
+    if !lockscreen_dir.exists() {
+        let fallback = plasma_shell_lockscreen_dir();
+        copy_dir_all(&fallback, &lockscreen_dir).with_context(|| {
+            format!(
+                "Failed to copy Plasma shell lock screen files from {}",
+                fallback.display()
+            )
+        })?;
+    }
+
+    write_lock_screen_manifest(&target_package)?;
+    write_lct_timer_qml(&lockscreen_dir)?;
+    inject_lct_timer(&lockscreen_dir.join("LockScreenUi.qml"))?;
+
+    if let Some(previous_package) = previous_package {
+        write_previous_lockscreen_package(&previous_package)?;
+    }
+
+    println!(
+        "Installed lock screen timer package at {}.",
+        target_package.display()
+    );
+
+    if run_apply_look_and_feel(LCT_LOCKSCREEN_PACKAGE) {
+        println!("Applied Plasma look-and-feel package: {LCT_LOCKSCREEN_PACKAGE}");
+    } else {
+        println!(
+            "Package installed, but applying it failed. Select \"{LCT_LOCKSCREEN_NAME}\" in KDE System Settings > Appearance > Global Theme."
+        );
+    }
+
+    Ok(())
+}
+
+fn remove_lock_screen_timer() -> Result<()> {
+    let target_package = lockscreen_package_dir();
+    if target_package.exists() {
+        fs::remove_dir_all(&target_package).with_context(|| {
+            format!(
+                "Failed to remove lock screen package at {}",
+                target_package.display()
+            )
+        })?;
+        println!("Removed lock screen timer package.");
+    } else {
+        println!("Lock screen timer package is not installed.");
+    }
+
+    if let Some(previous_package) = read_previous_lockscreen_package() {
+        if run_apply_look_and_feel(&previous_package) {
+            println!("Restored previous Plasma look-and-feel package: {previous_package}");
+            let _ = fs::remove_file(previous_lockscreen_package_path());
+            return Ok(());
+        }
+    }
+
+    println!("If it was active, select your previous Global Theme in KDE System Settings to switch back.");
     Ok(())
 }
 
@@ -380,6 +471,390 @@ fn state_path() -> PathBuf {
 
 fn overlay_pid_path() -> PathBuf {
     config_dir().join(OVERLAY_PID_FILE)
+}
+
+fn previous_lockscreen_package_path() -> PathBuf {
+    config_dir().join(PREVIOUS_LOCKSCREEN_PACKAGE_FILE)
+}
+
+fn plasma_user_look_and_feel_dir() -> PathBuf {
+    home_dir()
+        .join(".local")
+        .join("share")
+        .join("plasma")
+        .join("look-and-feel")
+}
+
+fn lockscreen_package_dir() -> PathBuf {
+    plasma_user_look_and_feel_dir().join(LCT_LOCKSCREEN_PACKAGE)
+}
+
+fn plasma_shell_lockscreen_dir() -> PathBuf {
+    PathBuf::from("/usr/share/plasma/shells/org.kde.plasma.desktop/contents/lockscreen")
+}
+
+fn find_source_look_and_feel_package() -> Option<PathBuf> {
+    if let Some(package) = read_previous_lockscreen_package() {
+        if let Some(path) = find_look_and_feel_package(&package) {
+            return Some(path);
+        }
+    }
+
+    for package in active_look_and_feel_candidates() {
+        if package == LCT_LOCKSCREEN_PACKAGE {
+            continue;
+        }
+        if let Some(path) = find_look_and_feel_package(&package) {
+            return Some(path);
+        }
+    }
+
+    for package in ["CachyOS-Nord", "org.kde.breeze.desktop"] {
+        if let Some(path) = find_look_and_feel_package(package) {
+            return Some(path);
+        }
+    }
+
+    None
+}
+
+fn active_non_lct_look_and_feel_package() -> Option<String> {
+    active_look_and_feel_candidates()
+        .into_iter()
+        .find(|package| package != LCT_LOCKSCREEN_PACKAGE)
+}
+
+fn read_previous_lockscreen_package() -> Option<String> {
+    fs::read_to_string(previous_lockscreen_package_path())
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && value != LCT_LOCKSCREEN_PACKAGE)
+}
+
+fn write_previous_lockscreen_package(package: &str) -> Result<()> {
+    fs::create_dir_all(config_dir()).context("Failed to create config directory")?;
+    fs::write(previous_lockscreen_package_path(), package)
+        .context("Failed to save previous Plasma look-and-feel package")
+}
+
+fn active_look_and_feel_candidates() -> Vec<String> {
+    let mut packages = Vec::new();
+
+    if let Ok(output) = Command::new("kreadconfig6")
+        .args([
+            "--file",
+            "kdeglobals",
+            "--group",
+            "KDE",
+            "--key",
+            "LookAndFeelPackage",
+        ])
+        .output()
+    {
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !value.is_empty() {
+            packages.push(value);
+        }
+    }
+
+    let kdeglobals = home_dir().join(".config").join("kdeglobals");
+    if let Ok(content) = fs::read_to_string(kdeglobals) {
+        if let Some(value) = read_ini_value(&content, "KDE", "LookAndFeelPackage") {
+            if !packages.contains(&value) {
+                packages.push(value);
+            }
+        }
+    }
+
+    packages
+}
+
+fn read_ini_value(content: &str, group: &str, key: &str) -> Option<String> {
+    let mut in_group = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_group = &trimmed[1..trimmed.len() - 1] == group;
+            continue;
+        }
+
+        if !in_group {
+            continue;
+        }
+
+        let Some((line_key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+
+        if line_key.trim() == key {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+
+    None
+}
+
+fn find_look_and_feel_package(package: &str) -> Option<PathBuf> {
+    [
+        plasma_user_look_and_feel_dir(),
+        PathBuf::from("/usr/share/plasma/look-and-feel"),
+        PathBuf::from("/usr/share/plasma/lookandfeel"),
+    ]
+    .into_iter()
+    .map(|dir| dir.join(package))
+    .find(|path| path.join("metadata.json").exists())
+}
+
+fn copy_dir_all(source: &Path, target: &Path) -> Result<()> {
+    fs::create_dir_all(target)
+        .with_context(|| format!("Failed to create directory {}", target.display()))?;
+
+    for entry in fs::read_dir(source)
+        .with_context(|| format!("Failed to read directory {}", source.display()))?
+    {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let source_path = entry.path();
+        let target_path = target.join(entry.file_name());
+
+        if file_type.is_dir() {
+            copy_dir_all(&source_path, &target_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&source_path, &target_path).with_context(|| {
+                format!(
+                    "Failed to copy {} to {}",
+                    source_path.display(),
+                    target_path.display()
+                )
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+fn write_lock_screen_manifest(package_dir: &Path) -> Result<()> {
+    let manifest = format!(
+        r#"{{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {{
+        "Authors": [
+            {{
+                "Name": "Limit Computer Time"
+            }}
+        ],
+        "Category": "Global Themes (Plasma 6)",
+        "Description": "Current Plasma look-and-feel with the Limit Computer Time lock screen timer",
+        "EnabledByDefault": false,
+        "Id": "{LCT_LOCKSCREEN_PACKAGE}",
+        "License": "AGPL-3.0-or-later",
+        "Name": "{LCT_LOCKSCREEN_NAME}",
+        "ServiceTypes": [
+            "Plasma/LookAndFeel"
+        ],
+        "Version": "0.1.0",
+        "Website": "https://www.gnu.org/licenses/agpl-3.0.html"
+    }},
+    "X-KPackage-Dependencies": []
+}}
+"#
+    );
+
+    fs::write(package_dir.join("metadata.json"), &manifest)
+        .context("Failed to write lock screen package metadata")?;
+    fs::write(package_dir.join("manifest.json"), manifest)
+        .context("Failed to write lock screen package manifest")
+}
+
+fn write_lct_timer_qml(lockscreen_dir: &Path) -> Result<()> {
+    let state_url = path_to_file_url(&state_path());
+    let qml = format!(
+        r#"/*
+    SPDX-FileCopyrightText: 2026 Limit Computer Time contributors
+
+    SPDX-License-Identifier: AGPL-3.0-or-later
+*/
+
+import QtQuick
+
+Item {{
+    id: lctTimer
+
+    readonly property string stateUrl: "{state_url}"
+    property string mainText: ""
+    property string subText: ""
+
+    implicitWidth: timerColumn.implicitWidth
+    implicitHeight: timerColumn.implicitHeight
+    visible: mainText.length > 0
+
+    function pad(value) {{
+        return value < 10 ? "0" + value : "" + value;
+    }}
+
+    function formatDuration(totalSeconds) {{
+        const seconds = Math.max(0, Number(totalSeconds || 0));
+        const hours = Math.floor(seconds / 3600);
+        const minutes = Math.floor((seconds % 3600) / 60);
+        const remainingSeconds = Math.floor(seconds % 60);
+        return pad(hours) + ":" + pad(minutes) + ":" + pad(remainingSeconds);
+    }}
+
+    function refresh() {{
+        const xhr = new XMLHttpRequest();
+        try {{
+            xhr.open("GET", stateUrl, false);
+            xhr.send();
+            if (xhr.status !== 0 && xhr.status !== 200) {{
+                mainText = "";
+                subText = "";
+                return;
+            }}
+
+            const state = JSON.parse(xhr.responseText);
+            if (state.expired) {{
+                mainText = "TIME EXPIRED";
+                subText = state.message || "locked until reset";
+            }} else {{
+                mainText = formatDuration(state.remaining_seconds);
+                subText = state.locked ? "paused while locked" : (state.message || "remaining");
+            }}
+        }} catch (error) {{
+            mainText = "";
+            subText = "";
+        }}
+    }}
+
+    Column {{
+        id: timerColumn
+        spacing: 2
+
+        Text {{
+            text: lctTimer.mainText
+            color: "white"
+            font.family: "monospace"
+            font.pixelSize: 28
+            font.bold: true
+            horizontalAlignment: Text.AlignRight
+            style: Text.Outline
+            styleColor: "black"
+        }}
+
+        Text {{
+            text: lctTimer.subText
+            color: "white"
+            opacity: 0.86
+            font.pixelSize: 12
+            horizontalAlignment: Text.AlignRight
+            anchors.right: parent.right
+            style: Text.Outline
+            styleColor: "black"
+        }}
+    }}
+
+    Timer {{
+        interval: 1000
+        running: true
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: lctTimer.refresh()
+    }}
+}}
+"#
+    );
+
+    fs::create_dir_all(lockscreen_dir).context("Failed to create lock screen directory")?;
+    fs::write(lockscreen_dir.join("LctTimer.qml"), qml).context("Failed to write LctTimer.qml")
+}
+
+fn inject_lct_timer(lock_screen_ui_path: &Path) -> Result<()> {
+    const BEGIN: &str = "        // LCT_LOCKSCREEN_TIMER_BEGIN";
+    const END: &str = "        // LCT_LOCKSCREEN_TIMER_END";
+    const INSERT_BEFORE: &str = "        VirtualKeyboardLoader {";
+
+    let mut content = fs::read_to_string(lock_screen_ui_path).with_context(|| {
+        format!(
+            "Failed to read lock screen QML file {}",
+            lock_screen_ui_path.display()
+        )
+    })?;
+
+    if let (Some(start), Some(end)) = (content.find(BEGIN), content.find(END)) {
+        let end = end + END.len();
+        content.replace_range(start..end, "");
+    }
+
+    let injection = r#"        // LCT_LOCKSCREEN_TIMER_BEGIN
+        LctTimer {
+            z: 2
+            anchors {
+                right: parent.right
+                bottom: parent.bottom
+                rightMargin: Kirigami.Units.gridUnit * 2
+                bottomMargin: Kirigami.Units.gridUnit * 3
+            }
+        }
+        // LCT_LOCKSCREEN_TIMER_END
+
+"#;
+
+    let Some(pos) = content.find(INSERT_BEFORE) else {
+        anyhow::bail!(
+            "Could not find insertion point in {}",
+            lock_screen_ui_path.display()
+        );
+    };
+    content.insert_str(pos, injection);
+
+    fs::write(lock_screen_ui_path, content).with_context(|| {
+        format!(
+            "Failed to write lock screen QML file {}",
+            lock_screen_ui_path.display()
+        )
+    })
+}
+
+fn path_to_file_url(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let escaped = absolute
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('"', "%22");
+    format!("file://{escaped}")
+}
+
+fn run_apply_look_and_feel(package: &str) -> bool {
+    if Command::new("plasma-apply-lookandfeel")
+        .args(["--apply", package])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    Command::new("lookandfeeltool")
+        .args(["-a", package])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 fn install_autostart(cfg: &Config) -> Result<()> {
