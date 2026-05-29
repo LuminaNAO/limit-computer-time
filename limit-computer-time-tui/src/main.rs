@@ -247,14 +247,6 @@ fn test_audio() -> Result<()> {
 }
 
 fn test_lock() -> Result<()> {
-    if !Confirm::new()
-        .with_prompt("Lock the screen now?")
-        .default(false)
-        .interact()?
-    {
-        return Ok(());
-    }
-
     if lock_screen_now() {
         println!("Lock command sent.");
     } else {
