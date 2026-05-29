@@ -13,6 +13,11 @@ static gboolean update_timer(GtkLabel *label, gpointer user_data) {
     return G_SOURCE_CONTINUE;
 }
 
+static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) {
+    // Do not fill background -> fully transparent
+    return FALSE;
+}
+
 int main(int argc, char *argv[]) {
     gtk_init(&argc, &argv);
 
@@ -22,12 +27,15 @@ int main(int argc, char *argv[]) {
 
     GtkWidget *label = gtk_label_new("00:00:00");
 
-    // Triple the font size (72px)
-    PangoFontDescription *font = pango_font_description_from_string("monospace 72");
+    // Reduced font size (36px)
+    PangoFontDescription *font = pango_font_description_from_string("monospace 36");
     gtk_widget_modify_font(label, font);
     pango_font_description_free(font);
 
     gtk_container_add(GTK_CONTAINER(window), label);
+
+    // Transparent background: consume draw event
+    g_signal_connect(window, "draw", G_CALLBACK(on_draw), NULL);
 
     gtk_layer_init_for_window(window);
     gtk_layer_set_layer(window, GTK_LAYER_SHELL_LAYER_OVERLAY);
