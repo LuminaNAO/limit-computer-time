@@ -99,6 +99,8 @@ fn main() -> Result<()> {
     println!("Limit Computer Time - Configuration");
     println!("==================================\n");
 
+    check_dependencies();
+
     loop {
         let mut cfg = load_config();
         print_current_settings(&cfg);
@@ -409,6 +411,93 @@ fn remove_qml_xhr_env() -> Result<()> {
             .with_context(|| format!("Failed to remove {}", path.display()))?;
     }
     Ok(())
+}
+
+fn check_dependencies() {
+    let mut missing: Vec<String> = Vec::new();
+
+    for bin in ["systemctl", "loginctl"] {
+        if which(bin).is_none() {
+            missing.push(format!("{bin} (required)"));
+        }
+    }
+
+    if which("qdbus6").is_none() && which("qdbus").is_none() {
+        missing.push("qdbus6 or qdbus (Arch: qt6-tools) — required for lock control".to_string());
+    }
+
+    for lib in ["libgtk-layer-shell.so.0", "libgtk-3.so.0"] {
+        if !shared_lib_available(lib) {
+            let pkg = match lib {
+                "libgtk-layer-shell.so.0" => "gtk-layer-shell",
+                "libgtk-3.so.0" => "gtk3",
+                _ => "",
+            };
+            missing.push(format!("{lib} (Arch: {pkg}) — required for timer-overlay"));
+        }
+    }
+
+    if which("pw-play").is_none()
+        && which("paplay").is_none()
+        && which("canberra-gtk-play").is_none()
+    {
+        missing.push(
+            "pw-play, paplay, or canberra-gtk-play (Arch: pipewire / libpulse / libcanberra-gstreamer) — needed for audio cues"
+                .to_string(),
+        );
+    }
+
+    if missing.is_empty() {
+        return;
+    }
+
+    println!("Warning: missing dependencies detected:");
+    for entry in &missing {
+        println!("  - {entry}");
+    }
+    println!();
+}
+
+fn which(program: &str) -> Option<PathBuf> {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {program}"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|out| {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if path.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(path))
+                }
+            } else {
+                None
+            }
+        })
+}
+
+fn shared_lib_available(name: &str) -> bool {
+    if let Ok(output) = Command::new("ldconfig").arg("-p").output() {
+        if output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.trim_start().starts_with(name))
+        {
+            return true;
+        }
+    }
+
+    for dir in ["/usr/lib", "/usr/lib64", "/lib", "/lib64"] {
+        if Path::new(dir).join(name).exists() {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn run_audio_command(program: &str, args: &[&str]) -> bool {
