@@ -10,6 +10,7 @@ const CONFIG_DIR: &str = "lct";
 const CONFIG_FILE: &str = "config.toml";
 const SERVICE_NAME: &str = "lct.service";
 const OVERLAY_DESKTOP_FILE: &str = "lct-overlay.desktop";
+const OVERLAY_PID_FILE: &str = "overlay.pid";
 const MAX_DAILY_MINUTES: u64 = 24 * 60;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -204,6 +205,9 @@ fn toggle_overlay(cfg: &mut Config) -> Result<()> {
         .interact()?;
     save_config(cfg)?;
     sync_overlay_autostart(cfg)?;
+    if !cfg.overlay.enabled {
+        stop_overlay_now()?;
+    }
     println!("Overlay enabled: {}", cfg.overlay.enabled);
     Ok(())
 }
@@ -301,6 +305,10 @@ fn state_path() -> PathBuf {
     config_dir().join("state.json")
 }
 
+fn overlay_pid_path() -> PathBuf {
+    config_dir().join(OVERLAY_PID_FILE)
+}
+
 fn install_autostart(cfg: &Config) -> Result<()> {
     fs::create_dir_all(systemd_user_dir()).context("Failed to create systemd user directory")?;
     let bin = find_binary("lct");
@@ -354,6 +362,7 @@ fn start_service() -> Result<()> {
 }
 
 fn stop_service() -> Result<()> {
+    stop_overlay_now()?;
     run_systemctl(&["stop", SERVICE_NAME])?;
     println!("Service stopped.");
     Ok(())
@@ -441,8 +450,10 @@ Start it from a Plasma terminal now, or log out and back in to let Plasma start 
         return Ok(());
     }
 
+    stop_overlay_now()?;
+
     let bin = find_binary("timer-overlay");
-    Command::new(&bin)
+    let child = Command::new(&bin)
         .arg("--state-file")
         .arg(state_path())
         .arg("--position")
@@ -453,8 +464,40 @@ Start it from a Plasma terminal now, or log out and back in to let Plasma start 
         .spawn()
         .with_context(|| format!("Failed to start timer-overlay now ({bin})"))?;
 
+    fs::create_dir_all(config_dir()).context("Failed to create config directory")?;
+    fs::write(overlay_pid_path(), child.id().to_string()).context("Failed to write overlay PID")?;
     println!("Overlay started in the current Wayland session.");
     Ok(())
+}
+
+fn stop_overlay_now() -> Result<()> {
+    let path = overlay_pid_path();
+    if let Ok(pid) = fs::read_to_string(&path)
+        .unwrap_or_default()
+        .trim()
+        .parse::<u32>()
+    {
+        if process_is_running(pid) {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
+    }
+
+    let _ = Command::new("pkill")
+        .args(["-x", "timer-overlay"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = fs::remove_file(path);
+    Ok(())
+}
+
+fn process_is_running(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 fn remove_overlay_autostart() -> Result<()> {
