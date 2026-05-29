@@ -47,7 +47,7 @@ mode = "midnight"
 
 [overlay]
 enabled = true
-position = "top-right"
+position = "bottom-right"
 
 [audio]
 enabled = true
@@ -121,7 +121,7 @@ qdbus6 org.freedesktop.ScreenSaver /ScreenSaver org.freedesktop.ScreenSaver.GetA
 The overlay is intentionally display-only. It accepts:
 
 ```bash
-timer-overlay --state-file ~/.config/lct/state.json --position top-right
+timer-overlay --state-file ~/.config/lct/state.json --position bottom-right
 ```
 
 Supported positions:
@@ -134,5 +134,5 @@ Supported positions:
 The overlay can still run standalone for visual testing:
 
 ```bash
-timer-overlay --mode countdown --duration 300 --position top-right
+timer-overlay --mode countdown --duration 300 --position bottom-right
 ```

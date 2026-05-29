@@ -67,7 +67,7 @@ impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            position: "top-right".to_string(),
+            position: "bottom-right".to_string(),
         }
     }
 }
@@ -195,12 +195,13 @@ fn main() -> Result<()> {
         } else if locked {
             state.message = "paused while locked".to_string();
         } else {
+            let previous_remaining = state.remaining_seconds;
             let decrement = elapsed_seconds_for_timer(elapsed);
             if decrement > 0 {
                 state.remaining_seconds = state.remaining_seconds.saturating_sub(decrement);
             }
             state.message = "running".to_string();
-            handle_audio_cues(&config, &state, &mut cue_state);
+            handle_audio_cues(&config, &state, &mut cue_state, previous_remaining);
 
             if state.remaining_seconds == 0 {
                 state.expired = true;
@@ -267,7 +268,12 @@ fn elapsed_seconds_for_timer(elapsed: Duration) -> u64 {
     }
 }
 
-fn handle_audio_cues(config: &Config, state: &State, cue_state: &mut CueState) {
+fn handle_audio_cues(
+    config: &Config,
+    state: &State,
+    cue_state: &mut CueState,
+    previous_remaining: u64,
+) {
     if !config.audio.enabled {
         return;
     }
@@ -281,13 +287,19 @@ fn handle_audio_cues(config: &Config, state: &State, cue_state: &mut CueState) {
     thresholds.extend([30 * 60, 15 * 60, 5 * 60]);
 
     for threshold in thresholds {
-        if state.remaining_seconds == threshold && !cue_state.fired.contains(&threshold) {
+        if crossed_threshold(previous_remaining, state.remaining_seconds, threshold)
+            && !cue_state.fired.contains(&threshold)
+        {
             cue_state.fired.push(threshold);
             speak_threshold(threshold);
             if threshold == 5 * 60 {
                 cue_state.alarm_active = true;
             }
         }
+    }
+
+    if state.remaining_seconds <= 5 * 60 {
+        cue_state.alarm_active = true;
     }
 
     if cue_state.alarm_active
@@ -297,6 +309,10 @@ fn handle_audio_cues(config: &Config, state: &State, cue_state: &mut CueState) {
         play_alarm();
         cue_state.next_alarm = Instant::now() + Duration::from_secs(10);
     }
+}
+
+fn crossed_threshold(previous_remaining: u64, remaining: u64, threshold: u64) -> bool {
+    previous_remaining >= threshold && remaining <= threshold
 }
 
 fn speak_threshold(seconds: u64) {
@@ -501,5 +517,13 @@ mod tests {
         assert_eq!(state.daily_budget_seconds, 5 * 60);
         assert_eq!(state.remaining_seconds, 5 * 60);
         assert!(!state.expired);
+    }
+
+    #[test]
+    fn audio_threshold_triggers_when_timer_crosses_it() {
+        assert!(crossed_threshold(300, 299, 300));
+        assert!(crossed_threshold(301, 300, 300));
+        assert!(!crossed_threshold(299, 298, 300));
+        assert!(!crossed_threshold(600, 599, 300));
     }
 }

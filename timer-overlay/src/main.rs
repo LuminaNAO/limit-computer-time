@@ -198,7 +198,7 @@ fn parse_args() -> Args {
     let mut state_file = None;
     let mut mode = String::from("countdown");
     let mut duration = 3600u64;
-    let mut position = String::from("top-right");
+    let mut position = String::from("bottom-right");
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;

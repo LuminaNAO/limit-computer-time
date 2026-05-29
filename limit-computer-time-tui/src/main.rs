@@ -65,7 +65,7 @@ impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            position: "top-right".to_string(),
+            position: "bottom-right".to_string(),
         }
     }
 }
@@ -104,6 +104,8 @@ fn main() -> Result<()> {
             "Set overlay position",
             "Enable/disable overlay",
             "Enable/disable audio cues",
+            "Test audio now",
+            "Test lock now",
             "Set expired unlock grace period",
             "Enable/disable autostart service",
             "Start service now",
@@ -122,11 +124,13 @@ fn main() -> Result<()> {
             1 => set_overlay_position(&mut cfg)?,
             2 => toggle_overlay(&mut cfg)?,
             3 => toggle_audio(&mut cfg)?,
-            4 => set_grace_period(&mut cfg)?,
-            5 => toggle_autostart()?,
-            6 => start_service()?,
-            7 => stop_service()?,
-            8 => {
+            4 => test_audio()?,
+            5 => test_lock()?,
+            6 => set_grace_period(&mut cfg)?,
+            7 => toggle_autostart()?,
+            8 => start_service()?,
+            9 => stop_service()?,
+            10 => {
                 println!("Goodbye!");
                 break;
             }
@@ -220,6 +224,83 @@ fn toggle_audio(cfg: &mut Config) -> Result<()> {
     save_config(cfg)?;
     println!("Audio enabled: {}", cfg.audio.enabled);
     Ok(())
+}
+
+fn test_audio() -> Result<()> {
+    println!("Testing speech...");
+    if run_audio_command("espeak-ng", &["Limit Computer Time audio test"])
+        || run_audio_command("spd-say", &["Limit Computer Time audio test"])
+    {
+        println!("Speech test command started.");
+    } else {
+        println!("Speech test failed. Install espeak-ng or speech-dispatcher.");
+    }
+
+    println!("Testing alarm...");
+    if run_audio_command("canberra-gtk-play", &["-i", "alarm-clock-elapsed"]) {
+        println!("Alarm test command started.");
+    } else {
+        println!("Alarm test failed. Install libcanberra.");
+    }
+
+    Ok(())
+}
+
+fn test_lock() -> Result<()> {
+    if !Confirm::new()
+        .with_prompt("Lock the screen now?")
+        .default(false)
+        .interact()?
+    {
+        return Ok(());
+    }
+
+    if lock_screen_now() {
+        println!("Lock command sent.");
+    } else {
+        println!("Lock command failed. Tried qdbus6, qdbus, and loginctl.");
+    }
+
+    Ok(())
+}
+
+fn run_audio_command(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+fn lock_screen_now() -> bool {
+    for program in ["qdbus6", "qdbus"] {
+        if Command::new(program)
+            .args([
+                "org.freedesktop.ScreenSaver",
+                "/ScreenSaver",
+                "org.freedesktop.ScreenSaver.Lock",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+
+    Command::new("loginctl")
+        .arg("lock-session")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 fn set_grace_period(cfg: &mut Config) -> Result<()> {
@@ -500,6 +581,9 @@ fn stop_overlay_now() -> Result<()> {
 fn process_is_running(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
