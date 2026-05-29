@@ -549,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "lct"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -567,7 +567,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "limit-computer-time-tui"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "dialoguer",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "timer-overlay"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "glib",
  "gtk",
