@@ -144,9 +144,9 @@ Normal Wayland clients cannot draw over KDE's lock screen. The clean integration
 
 The installer:
 
-- copies the current Plasma look-and-feel package into `~/.local/share/plasma/look-and-feel/org.lct.lockscreen.desktop`
+- copies Plasma's desktop shell package from `/usr/share/plasma/shells/org.kde.plasma.desktop` into `~/.local/share/plasma/shells/org.kde.plasma.desktop`
 - adds `LctTimer.qml` to the copied lock-screen QML
-- injects the timer into the copied `LockScreenUi.qml`
-- applies the generated package with `lookandfeeltool` when available
+- injects the timer into the copied `contents/lockscreen/LockScreenUi.qml`
+- removes the older generated look-and-feel package if it exists
 
-This does not modify files under `/usr/share`. If applying the package fails, select `Limit Computer Time Lock Screen` manually in KDE System Settings > Appearance > Global Theme. Use `Remove lock screen timer` in the TUI to delete the generated package.
+This does not modify files under `/usr/share`. Use `Remove lock screen timer` in the TUI to delete the generated shell override. If Plasma has cached the shell package, log out and back in once after installing or removing it.
