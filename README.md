@@ -8,9 +8,9 @@ License: AGPL-3.0-or-later.
 
 ## Components
 
-- `lct`: the user service daemon. Owns the timer, state persistence, lock detection, audio cues, overlay process, and relock grace policy.
+- `lct`: the user service daemon. Owns the timer, state persistence, lock detection, audio cues, and relock grace policy.
 - `timer-overlay`: a GTK layer-shell overlay that reads daemon state from disk and renders the countdown.
-- `limit-computer-time-tui`: an SSH-friendly terminal configurator and installer for the per-user systemd service.
+- `limit-computer-time-tui`: an SSH-friendly terminal configurator and installer for the per-user systemd service plus the Plasma/XDG overlay autostart entry.
 
 ## Build
 
@@ -60,7 +60,7 @@ Runtime state is persisted in `~/.config/lct/state.json`. The daemon rewrites th
 
 ## Service
 
-The TUI installs `~/.config/systemd/user/lct.service`:
+The TUI installs `~/.config/systemd/user/lct.service` for the daemon:
 
 ```ini
 [Unit]
@@ -76,14 +76,16 @@ RestartSec=5
 WantedBy=default.target
 ```
 
-Enable and start through the TUI, or manually:
+The TUI also installs `~/.config/autostart/lct-overlay.desktop` when the overlay is enabled. The overlay is intentionally started by Plasma/XDG autostart instead of the systemd user service, because GTK/Wayland clients need the graphical session environment from the compositor.
+
+Enable and start the daemon through the TUI, or manually:
 
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now lct.service
 ```
 
-`lct` and `timer-overlay` must be available either as sibling binaries in the same directory or through `PATH`.
+`lct` and `timer-overlay` must be available either as sibling binaries in the same directory or through `PATH`. If installed through the TUI from a release build, the generated service and desktop entry use the sibling binaries from that build directory.
 
 ## Runtime Behavior
 
@@ -92,7 +94,7 @@ systemctl --user enable --now lct.service
 - Counts down only while the screen is unlocked.
 - Treats long loop gaps as suspend/resume and does not charge the suspended time.
 - Persists remaining time to `state.json`.
-- Shows a layer-shell overlay when enabled.
+- Shows a layer-shell overlay when enabled through the XDG autostart entry.
 - Announces remaining time at each hour boundary, 30 minutes, 15 minutes, and 5 minutes when audio is enabled.
 - Starts an alarm cue after the 5-minute warning.
 - Locks the desktop at zero using KDE ScreenSaver D-Bus, with `loginctl lock-session` as fallback.

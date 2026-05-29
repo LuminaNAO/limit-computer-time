@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 const CONFIG_DIR: &str = "lct";
 const CONFIG_FILE: &str = "config.toml";
 const SERVICE_NAME: &str = "lct.service";
+const OVERLAY_DESKTOP_FILE: &str = "lct-overlay.desktop";
 const MAX_DAILY_MINUTES: u64 = 24 * 60;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -191,6 +192,7 @@ fn set_overlay_position(cfg: &mut Config) -> Result<()> {
         .interact()?;
     cfg.overlay.position = positions[idx].to_string();
     save_config(cfg)?;
+    sync_overlay_autostart(cfg)?;
     println!("Position set to: {}", cfg.overlay.position);
     Ok(())
 }
@@ -201,6 +203,7 @@ fn toggle_overlay(cfg: &mut Config) -> Result<()> {
         .default(cfg.overlay.enabled)
         .interact()?;
     save_config(cfg)?;
+    sync_overlay_autostart(cfg)?;
     println!("Overlay enabled: {}", cfg.overlay.enabled);
     Ok(())
 }
@@ -245,7 +248,7 @@ fn toggle_autostart() -> Result<()> {
             .default(true)
             .interact()?
         {
-            install_autostart()?;
+            install_autostart(&load_config())?;
             println!("Autostart enabled.");
         }
     }
@@ -282,11 +285,23 @@ fn systemd_user_dir() -> PathBuf {
     home_dir().join(".config").join("systemd").join("user")
 }
 
+fn autostart_dir() -> PathBuf {
+    home_dir().join(".config").join("autostart")
+}
+
 fn service_path() -> PathBuf {
     systemd_user_dir().join(SERVICE_NAME)
 }
 
-fn install_autostart() -> Result<()> {
+fn overlay_desktop_path() -> PathBuf {
+    autostart_dir().join(OVERLAY_DESKTOP_FILE)
+}
+
+fn state_path() -> PathBuf {
+    config_dir().join("state.json")
+}
+
+fn install_autostart(cfg: &Config) -> Result<()> {
     fs::create_dir_all(systemd_user_dir()).context("Failed to create systemd user directory")?;
     let bin = find_binary("lct");
 
@@ -306,6 +321,7 @@ WantedBy=default.target
     );
 
     fs::write(service_path(), service_content).context("Failed to write systemd service")?;
+    sync_overlay_autostart(cfg)?;
     run_systemctl(&["daemon-reload"])?;
     run_systemctl(&["enable", "--now", SERVICE_NAME])?;
     Ok(())
@@ -318,12 +334,13 @@ fn remove_autostart() -> Result<()> {
         run_systemctl(&["daemon-reload"])?;
     }
 
+    remove_overlay_autostart()?;
     Ok(())
 }
 
 fn start_service() -> Result<()> {
     if !service_path().exists() {
-        install_autostart()?;
+        install_autostart(&load_config())?;
     } else {
         run_systemctl(&["daemon-reload"])?;
         run_systemctl(&["start", SERVICE_NAME])?;
@@ -363,6 +380,68 @@ fn find_binary(name: &str) -> String {
     }
 
     name.to_string()
+}
+
+fn sync_overlay_autostart(cfg: &Config) -> Result<()> {
+    if !service_path().exists() {
+        return Ok(());
+    }
+
+    if cfg.overlay.enabled {
+        install_overlay_autostart(cfg)
+    } else {
+        remove_overlay_autostart()
+    }
+}
+
+fn install_overlay_autostart(cfg: &Config) -> Result<()> {
+    fs::create_dir_all(autostart_dir()).context("Failed to create XDG autostart directory")?;
+
+    let bin = find_binary("timer-overlay");
+    let exec = [
+        quote_desktop_arg(&bin),
+        "--state-file".to_string(),
+        quote_desktop_arg(&state_path().to_string_lossy()),
+        "--position".to_string(),
+        quote_desktop_arg(&cfg.overlay.position),
+    ]
+    .join(" ");
+
+    let desktop_content = format!(
+        r#"[Desktop Entry]
+Type=Application
+Name=Limit Computer Time Overlay
+Comment=Countdown overlay for Limit Computer Time
+Exec={exec}
+Terminal=false
+Hidden=false
+NoDisplay=true
+X-KDE-autostart-after=panel
+"#
+    );
+
+    fs::write(overlay_desktop_path(), desktop_content)
+        .context("Failed to write overlay autostart desktop entry")
+}
+
+fn remove_overlay_autostart() -> Result<()> {
+    let path = overlay_desktop_path();
+    if path.exists() {
+        fs::remove_file(path).context("Failed to remove overlay autostart desktop entry")?;
+    }
+    Ok(())
+}
+
+fn quote_desktop_arg(arg: &str) -> String {
+    if arg
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | ':'))
+    {
+        return arg.to_string();
+    }
+
+    let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 fn home_dir() -> PathBuf {

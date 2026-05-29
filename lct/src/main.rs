@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -152,58 +152,6 @@ impl CueState {
     }
 }
 
-struct OverlayProcess {
-    child: Option<Child>,
-}
-
-impl OverlayProcess {
-    fn new() -> Self {
-        Self { child: None }
-    }
-
-    fn ensure_running(&mut self, config: &Config, state_path: &Path) {
-        if !config.overlay.enabled {
-            self.stop();
-            return;
-        }
-
-        if let Some(child) = self.child.as_mut() {
-            match child.try_wait() {
-                Ok(None) => return,
-                Ok(Some(_)) | Err(_) => self.child = None,
-            }
-        }
-
-        let bin = find_binary("timer-overlay");
-        match Command::new(&bin)
-            .arg("--state-file")
-            .arg(state_path)
-            .arg("--position")
-            .arg(&config.overlay.position)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
-            Ok(child) => self.child = Some(child),
-            Err(e) => eprintln!("Failed to start timer-overlay ({bin}): {e}"),
-        }
-    }
-
-    fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-impl Drop for OverlayProcess {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 fn main() -> Result<()> {
     let paths = Paths::new()?;
     fs::create_dir_all(&paths.config_dir).context("failed to create config directory")?;
@@ -218,7 +166,6 @@ fn main() -> Result<()> {
 
     write_state(&paths.state_path, &state)?;
 
-    let mut overlay = OverlayProcess::new();
     let mut cue_state = CueState::new();
     let mut last_tick = Instant::now();
     let mut grace_deadline: Option<Instant> = None;
@@ -231,8 +178,6 @@ fn main() -> Result<()> {
             cue_state.reset();
             grace_deadline = None;
         }
-
-        overlay.ensure_running(&config, &paths.state_path);
 
         let locked = is_screen_locked();
         let now = Instant::now();
@@ -462,19 +407,6 @@ fn write_state(path: &Path, state: &State) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_string_pretty(state)?).context("failed to write state")?;
     fs::rename(tmp, path).context("failed to replace state")
-}
-
-fn find_binary(name: &str) -> String {
-    if let Ok(current) = std::env::current_exe() {
-        if let Some(dir) = current.parent() {
-            let sibling = dir.join(name);
-            if sibling.exists() {
-                return sibling.to_string_lossy().into_owned();
-            }
-        }
-    }
-
-    name.to_string()
 }
 
 struct Paths {
