@@ -76,7 +76,7 @@ RestartSec=5
 WantedBy=default.target
 ```
 
-The TUI also installs `~/.config/autostart/lct-overlay.desktop` when the overlay is enabled. The overlay is intentionally started by Plasma/XDG autostart instead of the systemd user service, because GTK/Wayland clients need the graphical session environment from the compositor.
+The TUI also installs `~/.config/autostart/lct-overlay.desktop` when the overlay is enabled. The overlay is intentionally started by Plasma/XDG autostart instead of the systemd user service, because GTK/Wayland clients need the graphical session environment from the compositor. When `Start service now` is run from a Plasma terminal with `WAYLAND_DISPLAY` set, the TUI also starts the overlay immediately; over SSH, the overlay will appear after the next graphical login.
 
 Enable and start the daemon through the TUI, or manually:
 

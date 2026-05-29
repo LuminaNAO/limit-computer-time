@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 use dialoguer::{Confirm, Input, Select};
@@ -324,6 +324,7 @@ WantedBy=default.target
     sync_overlay_autostart(cfg)?;
     run_systemctl(&["daemon-reload"])?;
     run_systemctl(&["enable", "--now", SERVICE_NAME])?;
+    start_overlay_now(cfg)?;
     Ok(())
 }
 
@@ -339,11 +340,14 @@ fn remove_autostart() -> Result<()> {
 }
 
 fn start_service() -> Result<()> {
+    let cfg = load_config();
     if !service_path().exists() {
-        install_autostart(&load_config())?;
+        install_autostart(&cfg)?;
     } else {
+        sync_overlay_autostart(&cfg)?;
         run_systemctl(&["daemon-reload"])?;
         run_systemctl(&["start", SERVICE_NAME])?;
+        start_overlay_now(&cfg)?;
     }
     println!("Service started.");
     Ok(())
@@ -422,6 +426,35 @@ X-KDE-autostart-after=panel
 
     fs::write(overlay_desktop_path(), desktop_content)
         .context("Failed to write overlay autostart desktop entry")
+}
+
+fn start_overlay_now(cfg: &Config) -> Result<()> {
+    if !cfg.overlay.enabled {
+        return Ok(());
+    }
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!(
+            "Overlay autostart installed, but no WAYLAND_DISPLAY is present in this shell. \
+Start it from a Plasma terminal now, or log out and back in to let Plasma start it."
+        );
+        return Ok(());
+    }
+
+    let bin = find_binary("timer-overlay");
+    Command::new(&bin)
+        .arg("--state-file")
+        .arg(state_path())
+        .arg("--position")
+        .arg(&cfg.overlay.position)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Failed to start timer-overlay now ({bin})"))?;
+
+    println!("Overlay started in the current Wayland session.");
+    Ok(())
 }
 
 fn remove_overlay_autostart() -> Result<()> {
