@@ -99,9 +99,10 @@ fn main() -> Result<()> {
     println!("Limit Computer Time - Configuration");
     println!("==================================\n");
 
-    let mut cfg = load_config();
-
     loop {
+        let mut cfg = load_config();
+        print_current_settings(&cfg);
+
         let options = vec![
             "Set daily time budget",
             "Set overlay position",
@@ -148,6 +149,46 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_current_settings(cfg: &Config) {
+    println!("Current settings:");
+    println!(
+        "  Daily budget: {}h {}m",
+        cfg.time.daily_hours, cfg.time.daily_minutes
+    );
+    println!(
+        "  Overlay: {} ({})",
+        enabled_label(cfg.overlay.enabled),
+        cfg.overlay.position
+    );
+    println!("  Audio cues: {}", enabled_label(cfg.audio.enabled));
+    println!("  Expired unlock grace: {}s", cfg.lock.grace_seconds);
+    println!(
+        "  Autostart service: {}",
+        installed_label(service_path().exists())
+    );
+    println!(
+        "  Lock screen timer: {}",
+        installed_label(lockscreen_package_dir().exists())
+    );
+    println!();
+}
+
+fn enabled_label(enabled: bool) -> &'static str {
+    if enabled {
+        "enabled"
+    } else {
+        "disabled"
+    }
+}
+
+fn installed_label(installed: bool) -> &'static str {
+    if installed {
+        "installed"
+    } else {
+        "not installed"
+    }
 }
 
 fn set_daily_budget(cfg: &mut Config) -> Result<()> {
