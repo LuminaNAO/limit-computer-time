@@ -96,7 +96,7 @@ systemctl --user enable --now lct.service
 - Persists remaining time to `state.json`.
 - Shows a layer-shell overlay when enabled through the XDG autostart entry.
 - Announces remaining time at each hour boundary, 30 minutes, 15 minutes, and 5 minutes when audio is enabled.
-- Starts an alarm cue after the 5-minute warning.
+- Starts an alarm cue after the 5-minute warning and repeats it every 10 seconds until expiry. LCT first tries installed KDE/Freedesktop sound files through `pw-play` or `paplay`, then falls back to `canberra-gtk-play` sound events.
 - Locks the desktop at zero using KDE ScreenSaver D-Bus, with `loginctl lock-session` as fallback.
 - After expiration, every unlock starts `lock.grace_seconds`; when it reaches zero, LCT locks again.
 

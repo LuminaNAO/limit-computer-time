@@ -285,10 +285,10 @@ fn test_audio() -> Result<()> {
     }
 
     println!("Testing alarm...");
-    if run_audio_command("canberra-gtk-play", &["-i", "alarm-clock-elapsed"]) {
+    if test_alarm_sound() {
         println!("Alarm test command started.");
     } else {
-        println!("Alarm test failed. Install libcanberra.");
+        println!("Alarm test failed. Install pipewire-utils, pulseaudio-utils, or libcanberra.");
     }
 
     Ok(())
@@ -396,6 +396,23 @@ fn run_audio_command(program: &str, args: &[&str]) -> bool {
         .stderr(Stdio::null())
         .spawn()
         .is_ok()
+}
+
+fn test_alarm_sound() -> bool {
+    play_sound_file("/usr/share/sounds/ocean/stereo/alarm-clock-elapsed.oga")
+        || play_sound_file("/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga")
+        || play_sound_file("/usr/share/sounds/freedesktop/stereo/dialog-warning.oga")
+        || run_audio_command("canberra-gtk-play", &["-i", "alarm-clock-elapsed"])
+        || run_audio_command("canberra-gtk-play", &["-i", "dialog-warning"])
+        || run_audio_command("canberra-gtk-play", &["-i", "bell"])
+}
+
+fn play_sound_file(path: &str) -> bool {
+    if !Path::new(path).exists() {
+        return false;
+    }
+
+    run_audio_command("pw-play", &[path]) || run_audio_command("paplay", &[path])
 }
 
 fn lock_screen_now() -> bool {

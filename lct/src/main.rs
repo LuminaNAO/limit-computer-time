@@ -351,12 +351,48 @@ fn speak_threshold(seconds: u64) {
 }
 
 fn play_alarm() {
-    let _ = Command::new("canberra-gtk-play")
-        .args(["-i", "alarm-clock-elapsed"])
+    if play_sound_file("/usr/share/sounds/ocean/stereo/alarm-clock-elapsed.oga")
+        || play_sound_file("/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga")
+        || play_sound_file("/usr/share/sounds/freedesktop/stereo/dialog-warning.oga")
+        || play_sound_event("alarm-clock-elapsed")
+        || play_sound_event("dialog-warning")
+        || play_sound_event("bell")
+    {
+        return;
+    }
+
+    eprintln!("lct: failed to start an alarm sound command");
+}
+
+fn play_sound_file(path: &str) -> bool {
+    if !Path::new(path).exists() {
+        return false;
+    }
+
+    for program in ["pw-play", "paplay"] {
+        if Command::new(program)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn play_sound_event(event: &str) -> bool {
+    Command::new("canberra-gtk-play")
+        .args(["-i", event])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+        .is_ok()
 }
 
 fn lock_screen() {
