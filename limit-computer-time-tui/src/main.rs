@@ -108,7 +108,8 @@ fn main() -> Result<()> {
             "Set overlay position",
             "Enable/disable overlay",
             "Enable/disable audio cues",
-            "Test audio now",
+            "Test time alert now",
+            "Test alarm now",
             "Test lock now",
             "Install/update lock screen timer",
             "Remove lock screen timer",
@@ -130,15 +131,16 @@ fn main() -> Result<()> {
             1 => set_overlay_position(&mut cfg)?,
             2 => toggle_overlay(&mut cfg)?,
             3 => toggle_audio(&mut cfg)?,
-            4 => test_audio()?,
-            5 => test_lock()?,
-            6 => install_lock_screen_timer()?,
-            7 => remove_lock_screen_timer()?,
-            8 => set_grace_period(&mut cfg)?,
-            9 => toggle_autostart()?,
-            10 => start_service()?,
-            11 => stop_service()?,
-            12 => {
+            4 => test_time_alert()?,
+            5 => test_alarm()?,
+            6 => test_lock()?,
+            7 => install_lock_screen_timer()?,
+            8 => remove_lock_screen_timer()?,
+            9 => set_grace_period(&mut cfg)?,
+            10 => toggle_autostart()?,
+            11 => start_service()?,
+            12 => stop_service()?,
+            13 => {
                 println!("Goodbye!");
                 break;
             }
@@ -274,16 +276,20 @@ fn toggle_audio(cfg: &mut Config) -> Result<()> {
     Ok(())
 }
 
-fn test_audio() -> Result<()> {
-    println!("Testing speech...");
+fn test_time_alert() -> Result<()> {
+    println!("Testing time alert...");
     if run_audio_command("espeak-ng", &["Limit Computer Time audio test"])
         || run_audio_command("spd-say", &["Limit Computer Time audio test"])
     {
-        println!("Speech test command started.");
+        println!("Time alert command started.");
     } else {
-        println!("Speech test failed. Install espeak-ng or speech-dispatcher.");
+        println!("Time alert failed. Install espeak-ng or speech-dispatcher.");
     }
 
+    Ok(())
+}
+
+fn test_alarm() -> Result<()> {
     println!("Testing alarm...");
     if test_alarm_sound() {
         println!("Alarm test command started.");
