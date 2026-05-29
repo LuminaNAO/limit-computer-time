@@ -1,0 +1,14 @@
+[package]
+name = "lct"
+version = "0.1.0"
+edition = "2021"
+description = "Daily desktop time budget daemon for KDE Plasma on Wayland"
+license = "AGPL-3.0-or-later"
+repository = "ssh://git@10.10.10.233/home/git/limit-computer-time.git"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"

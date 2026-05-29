@@ -1,0 +1,537 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use chrono::{Local, NaiveDate};
+use serde::{Deserialize, Serialize};
+
+const APP_DIR: &str = "lct";
+const CONFIG_FILE: &str = "config.toml";
+const STATE_FILE: &str = "state.json";
+const DEFAULT_DAILY_HOURS: u64 = 5;
+const DEFAULT_GRACE_SECONDS: u64 = 30;
+const MAX_DAILY_MINUTES: u64 = 24 * 60;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Config {
+    #[serde(default)]
+    time: TimeConfig,
+    #[serde(default)]
+    reset: ResetConfig,
+    #[serde(default)]
+    overlay: OverlayConfig,
+    #[serde(default)]
+    audio: AudioConfig,
+    #[serde(default)]
+    lock: LockConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TimeConfig {
+    daily_hours: u64,
+    daily_minutes: u64,
+}
+
+impl Default for TimeConfig {
+    fn default() -> Self {
+        Self {
+            daily_hours: DEFAULT_DAILY_HOURS,
+            daily_minutes: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ResetConfig {
+    mode: String,
+}
+
+impl Default for ResetConfig {
+    fn default() -> Self {
+        Self {
+            mode: "midnight".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OverlayConfig {
+    enabled: bool,
+    position: String,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: "top-right".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AudioConfig {
+    enabled: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LockConfig {
+    grace_seconds: u64,
+}
+
+impl Default for LockConfig {
+    fn default() -> Self {
+        Self {
+            grace_seconds: DEFAULT_GRACE_SECONDS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct State {
+    date: NaiveDate,
+    remaining_seconds: u64,
+    expired: bool,
+    locked: bool,
+    grace_remaining_seconds: u64,
+    message: String,
+}
+
+impl State {
+    fn fresh(config: &Config, date: NaiveDate) -> Self {
+        Self {
+            date,
+            remaining_seconds: config.daily_seconds(),
+            expired: false,
+            locked: false,
+            grace_remaining_seconds: 0,
+            message: "running".to_string(),
+        }
+    }
+}
+
+impl Config {
+    fn daily_seconds(&self) -> u64 {
+        self.time
+            .daily_hours
+            .saturating_mul(60)
+            .saturating_add(self.time.daily_minutes)
+            .clamp(1, MAX_DAILY_MINUTES)
+            * 60
+    }
+}
+
+struct CueState {
+    fired: Vec<u64>,
+    alarm_active: bool,
+    next_alarm: Instant,
+}
+
+impl CueState {
+    fn new() -> Self {
+        Self {
+            fired: Vec::new(),
+            alarm_active: false,
+            next_alarm: Instant::now(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.fired.clear();
+        self.alarm_active = false;
+        self.next_alarm = Instant::now();
+    }
+}
+
+struct OverlayProcess {
+    child: Option<Child>,
+}
+
+impl OverlayProcess {
+    fn new() -> Self {
+        Self { child: None }
+    }
+
+    fn ensure_running(&mut self, config: &Config, state_path: &Path) {
+        if !config.overlay.enabled {
+            self.stop();
+            return;
+        }
+
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return,
+                Ok(Some(_)) | Err(_) => self.child = None,
+            }
+        }
+
+        let bin = find_binary("timer-overlay");
+        match Command::new(&bin)
+            .arg("--state-file")
+            .arg(state_path)
+            .arg("--position")
+            .arg(&config.overlay.position)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(child) => self.child = Some(child),
+            Err(e) => eprintln!("Failed to start timer-overlay ({bin}): {e}"),
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for OverlayProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn main() -> Result<()> {
+    let paths = Paths::new()?;
+    fs::create_dir_all(&paths.config_dir).context("failed to create config directory")?;
+
+    let config = load_config(&paths.config_path)?;
+    let today = Local::now().date_naive();
+    let mut state = load_state(&paths.state_path).unwrap_or_else(|| State::fresh(&config, today));
+
+    if state.date != today {
+        state = State::fresh(&config, today);
+    }
+
+    write_state(&paths.state_path, &state)?;
+
+    let mut overlay = OverlayProcess::new();
+    let mut cue_state = CueState::new();
+    let mut last_tick = Instant::now();
+    let mut grace_deadline: Option<Instant> = None;
+    let mut was_locked = is_screen_locked();
+
+    loop {
+        let now_date = Local::now().date_naive();
+        if state.date != now_date {
+            state = State::fresh(&config, now_date);
+            cue_state.reset();
+            grace_deadline = None;
+        }
+
+        overlay.ensure_running(&config, &paths.state_path);
+
+        let locked = is_screen_locked();
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(last_tick);
+        last_tick = now;
+
+        if state.expired {
+            handle_expired(&config, &mut state, locked, was_locked, &mut grace_deadline);
+        } else if locked {
+            state.message = "paused while locked".to_string();
+        } else {
+            let decrement = elapsed_seconds_for_timer(elapsed);
+            if decrement > 0 {
+                state.remaining_seconds = state.remaining_seconds.saturating_sub(decrement);
+            }
+            state.message = "running".to_string();
+            handle_audio_cues(&config, &state, &mut cue_state);
+
+            if state.remaining_seconds == 0 {
+                state.expired = true;
+                state.message = "time expired".to_string();
+                lock_screen();
+            }
+        }
+
+        state.locked = locked;
+        write_state(&paths.state_path, &state)?;
+        was_locked = locked;
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn handle_expired(
+    config: &Config,
+    state: &mut State,
+    locked: bool,
+    was_locked: bool,
+    grace_deadline: &mut Option<Instant>,
+) {
+    if locked {
+        state.grace_remaining_seconds = 0;
+        state.message = "locked until next reset".to_string();
+        *grace_deadline = None;
+        return;
+    }
+
+    if was_locked || grace_deadline.is_none() {
+        *grace_deadline = Some(Instant::now() + Duration::from_secs(config.lock.grace_seconds));
+    }
+
+    let deadline = grace_deadline.expect("grace deadline is set");
+    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+    state.grace_remaining_seconds = remaining;
+    state.message = format!("expired: relocking in {remaining}s");
+
+    if remaining == 0 {
+        state.message = "time expired".to_string();
+        lock_screen();
+        *grace_deadline = None;
+    }
+}
+
+fn elapsed_seconds_for_timer(elapsed: Duration) -> u64 {
+    if elapsed > Duration::from_secs(5) {
+        0
+    } else {
+        elapsed.as_secs().max(1)
+    }
+}
+
+fn handle_audio_cues(config: &Config, state: &State, cue_state: &mut CueState) {
+    if !config.audio.enabled {
+        return;
+    }
+
+    let mut thresholds = Vec::new();
+    let mut hour = state.remaining_seconds / 3600;
+    while hour > 0 {
+        thresholds.push(hour * 3600);
+        hour -= 1;
+    }
+    thresholds.extend([30 * 60, 15 * 60, 5 * 60]);
+
+    for threshold in thresholds {
+        if state.remaining_seconds == threshold && !cue_state.fired.contains(&threshold) {
+            cue_state.fired.push(threshold);
+            speak_threshold(threshold);
+            if threshold == 5 * 60 {
+                cue_state.alarm_active = true;
+            }
+        }
+    }
+
+    if cue_state.alarm_active
+        && state.remaining_seconds > 0
+        && Instant::now() >= cue_state.next_alarm
+    {
+        play_alarm();
+        cue_state.next_alarm = Instant::now() + Duration::from_secs(10);
+    }
+}
+
+fn speak_threshold(seconds: u64) {
+    let text = match seconds {
+        1800 => "Half an hour remaining".to_string(),
+        900 => "15 minutes remaining".to_string(),
+        300 => "5 minutes remaining".to_string(),
+        _ if seconds.is_multiple_of(3600) => {
+            let hours = seconds / 3600;
+            if hours == 1 {
+                "1 hour remaining".to_string()
+            } else {
+                format!("{hours} hours remaining")
+            }
+        }
+        _ => return,
+    };
+
+    if Command::new("espeak-ng")
+        .arg(&text)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+    {
+        return;
+    }
+
+    let _ = Command::new("spd-say")
+        .arg(&text)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn play_alarm() {
+    let _ = Command::new("canberra-gtk-play")
+        .args(["-i", "alarm-clock-elapsed"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn lock_screen() {
+    for program in ["qdbus6", "qdbus"] {
+        match Command::new(program)
+            .args([
+                "org.freedesktop.ScreenSaver",
+                "/ScreenSaver",
+                "org.freedesktop.ScreenSaver.Lock",
+            ])
+            .status()
+        {
+            Ok(status) if status.success() => return,
+            _ => {}
+        }
+    }
+
+    let _ = Command::new("loginctl").arg("lock-session").status();
+}
+
+fn is_screen_locked() -> bool {
+    for program in ["qdbus6", "qdbus"] {
+        let output = Command::new(program)
+            .args([
+                "org.freedesktop.ScreenSaver",
+                "/ScreenSaver",
+                "org.freedesktop.ScreenSaver.GetActive",
+            ])
+            .output();
+
+        if let Ok(output) = output {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return stdout.trim().eq_ignore_ascii_case("true");
+            }
+        }
+    }
+
+    if let Ok(session_id) = std::env::var("XDG_SESSION_ID") {
+        let output = Command::new("loginctl")
+            .args(["show-session", &session_id, "-p", "LockedHint", "--value"])
+            .output();
+
+        if let Ok(output) = output {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return stdout.trim().eq_ignore_ascii_case("yes")
+                    || stdout.trim().eq_ignore_ascii_case("true");
+            }
+        }
+    }
+
+    false
+}
+
+fn load_config(path: &Path) -> Result<Config> {
+    if !path.exists() {
+        let config = Config::default();
+        write_config(path, &config)?;
+        return Ok(config);
+    }
+
+    let content = fs::read_to_string(path).context("failed to read config")?;
+    toml::from_str(&content).context("failed to parse config")
+}
+
+fn write_config(path: &Path, config: &Config) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).context("failed to create config directory")?;
+    }
+    fs::write(path, toml::to_string_pretty(config)?).context("failed to write config")
+}
+
+fn load_state(path: &Path) -> Option<State> {
+    let content = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+fn write_state(path: &Path, state: &State) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).context("failed to create state directory")?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(state)?).context("failed to write state")?;
+    fs::rename(tmp, path).context("failed to replace state")
+}
+
+fn find_binary(name: &str) -> String {
+    if let Ok(current) = std::env::current_exe() {
+        if let Some(dir) = current.parent() {
+            let sibling = dir.join(name);
+            if sibling.exists() {
+                return sibling.to_string_lossy().into_owned();
+            }
+        }
+    }
+
+    name.to_string()
+}
+
+struct Paths {
+    config_dir: PathBuf,
+    config_path: PathBuf,
+    state_path: PathBuf,
+}
+
+impl Paths {
+    fn new() -> Result<Self> {
+        let home = home_dir()?;
+        let config_dir = home.join(".config").join(APP_DIR);
+        Ok(Self {
+            config_path: config_dir.join(CONFIG_FILE),
+            state_path: config_dir.join(STATE_FILE),
+            config_dir,
+        })
+    }
+}
+
+fn home_dir() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .context("failed to locate home directory from HOME")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daily_seconds_clamps_to_one_day() {
+        let mut config = Config::default();
+        config.time.daily_hours = u64::MAX;
+        config.time.daily_minutes = u64::MAX;
+
+        assert_eq!(config.daily_seconds(), 24 * 60 * 60);
+    }
+
+    #[test]
+    fn daily_seconds_uses_at_least_one_minute() {
+        let mut config = Config::default();
+        config.time.daily_hours = 0;
+        config.time.daily_minutes = 0;
+
+        assert_eq!(config.daily_seconds(), 60);
+    }
+
+    #[test]
+    fn suspend_sized_gap_does_not_count() {
+        assert_eq!(elapsed_seconds_for_timer(Duration::from_secs(6)), 0);
+    }
+
+    #[test]
+    fn normal_tick_counts_at_least_one_second() {
+        assert_eq!(elapsed_seconds_for_timer(Duration::from_millis(200)), 1);
+        assert_eq!(elapsed_seconds_for_timer(Duration::from_secs(2)), 2);
+    }
+}

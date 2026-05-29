@@ -2,8 +2,13 @@
 name = "timer-overlay"
 version = "0.1.0"
 edition = "2021"
+description = "Layer-shell countdown overlay for Limit Computer Time"
+license = "AGPL-3.0-or-later"
+repository = "ssh://git@10.10.10.233/home/git/limit-computer-time.git"
 
 [dependencies]
 gtk = "0.18"
 glib = "0.18"
-gtk-layer-shell = "0.8"
+gtk-layer-shell = { version = "0.8", features = ["v0_6"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

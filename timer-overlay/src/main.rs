@@ -1,40 +1,88 @@
-use std::process::Command;
-
+use std::fs;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use glib::{ControlFlow, Propagation};
+use glib::{self, ControlFlow, Propagation};
 use gtk::gdk;
 use gtk::prelude::*;
 use gtk::{Label, Window, WindowType};
-use gtk_layer_shell::{Edge, Layer, LayerShell};
+use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+struct TimerState {
+    remaining_seconds: u64,
+    expired: bool,
+    locked: bool,
+    grace_remaining_seconds: u64,
+    message: String,
+}
+
+struct Args {
+    state_file: Option<PathBuf>,
+    mode: String,
+    duration: u64,
+    position: String,
+}
 
 fn main() {
-    // Parse CLI arguments
-    let args: Vec<String> = std::env::args().collect();
-    let (mode, duration, position) = parse_args(&args);
+    let args = parse_args();
 
-    // Initialize GTK
     if let Err(e) = gtk::init() {
-        eprintln!("Failed to initialize GTK: {}", e);
+        eprintln!("Failed to initialize GTK: {e}");
         std::process::exit(1);
     }
 
-    // Create window
     let window = Window::new(WindowType::Toplevel);
     window.set_decorated(false);
     window.set_resizable(false);
     window.set_app_paintable(true);
-
-    // Initialize as a layer-shell surface
+    window.set_default_size(170, 42);
     window.init_layer_shell();
+    window.set_namespace("limit-computer-time");
     window.set_layer(Layer::Overlay);
     window.set_exclusive_zone(-1);
-    // Disable keyboard focus (deprecated in 0.6, but still safe)
-    #[allow(deprecated)]
-    window.set_keyboard_interactivity(false);
+    window.set_layer_shell_margin(Edge::Top, 10);
+    window.set_layer_shell_margin(Edge::Right, 10);
+    window.set_layer_shell_margin(Edge::Bottom, 10);
+    window.set_layer_shell_margin(Edge::Left, 10);
+    window.set_keyboard_mode(KeyboardMode::None);
 
-    // Set anchors based on position
-    match position.as_str() {
+    set_position(&window, &args.position);
+
+    let label = Label::new(None);
+    label.set_use_markup(true);
+    label.set_xalign(0.5);
+    label.set_yalign(0.5);
+    label.set_margin_top(8);
+    label.set_margin_bottom(8);
+    label.set_margin_start(10);
+    label.set_margin_end(10);
+
+    if let Some(state_file) = args.state_file {
+        update_from_state_file(&label, &state_file);
+        let state_label = label.clone();
+        glib::timeout_add_local(Duration::from_secs(1), move || {
+            update_from_state_file(&state_label, &state_file);
+            ControlFlow::Continue
+        });
+    } else {
+        run_standalone_timer(&label, args.mode, args.duration);
+    }
+
+    window.add(&label);
+    window.show_all();
+
+    window.connect_delete_event(|_, _: &gdk::Event| {
+        eprintln!("Ignoring timer-overlay close request");
+        Propagation::Stop
+    });
+
+    gtk::main();
+}
+
+fn set_position(window: &Window, position: &str) {
+    match position {
         "top-right" => {
             window.set_anchor(Edge::Top, true);
             window.set_anchor(Edge::Right, true);
@@ -52,155 +100,171 @@ fn main() {
             window.set_anchor(Edge::Left, true);
         }
         _ => {
-            // Default to top-right
             window.set_anchor(Edge::Top, true);
             window.set_anchor(Edge::Right, true);
         }
     }
-
-    // Create timer label
-    let label = Label::new(None);
-    label.set_use_markup(true);
-
-    // Initial display
-    if mode == "countdown" {
-        label.set_markup(&format!(
-            "<span foreground=\"#00ffcc\" font_family=\"monospace\" font_size=\"14\">Time left: {}</span>",
-            format_time(duration)
-        ));
-    } else {
-        label.set_markup(&format!(
-            "<span foreground=\"#00ffcc\" font_family=\"monospace\" font_size=\"14\">Time: 00:00:00</span>"
-        ));
-    }
-
-    window.add(&label);
-    window.show_all();
-
-    // Timer logic using glib timeout
-    let is_countdown = mode == "countdown";
-    let mut remaining = duration;
-
-    glib::timeout_add_local(Duration::from_secs(1), move || {
-        if is_countdown {
-            if remaining > 0 {
-                remaining -= 1;
-            } else {
-                // Time expired — lock the screen
-                if let Err(e) = lock_screen() {
-                    eprintln!("Failed to lock screen: {}", e);
-                }
-                // Keep running but show zero
-            }
-            label.set_markup(&format!(
-                "<span foreground=\"#00ffcc\" font_family=\"monospace\" font_size=\"14\">Time left: {}</span>",
-                format_time(remaining)
-            ));
-        } else {
-            // Elapsed mode
-            remaining += 1;
-            label.set_markup(&format!(
-                "<span foreground=\"#00ffcc\" font_family=\"monospace\" font_size=\"14\">Time: {}</span>",
-                format_time(remaining)
-            ));
-        }
-
-        ControlFlow::Continue
-    });
-
-    // Handle window close
-    window.connect_delete_event(|_, _: &gdk::Event| {
-        gtk::main_quit();
-        Propagation::Proceed
-    });
-
-    gtk::main();
 }
 
-/// Parse command-line arguments.
-/// Returns: (mode, duration_seconds, position)
-fn parse_args(args: &[String]) -> (String, u64, String) {
+fn update_from_state_file(label: &Label, path: &PathBuf) {
+    match fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<TimerState>(&content).ok())
+    {
+        Some(state) => label.set_markup(&markup_for_state(&state)),
+        None => label.set_markup(&markup("#9ca3af", "LCT --:--:--", "waiting")),
+    }
+}
+
+fn markup_for_state(state: &TimerState) -> String {
+    if state.expired && state.grace_remaining_seconds > 0 {
+        return markup(
+            "#ff453a",
+            &format!("Relock: {}", format_time(state.grace_remaining_seconds)),
+            &state.message,
+        );
+    }
+
+    if state.expired {
+        return markup("#ff453a", "Time expired", &state.message);
+    }
+
+    let color = color_for_remaining(state.remaining_seconds);
+    let status = if state.locked {
+        "paused"
+    } else {
+        &state.message
+    };
+    markup(
+        color,
+        &format!("Time left: {}", format_time(state.remaining_seconds)),
+        status,
+    )
+}
+
+fn markup(color: &str, primary: &str, secondary: &str) -> String {
+    format!(
+        "<span font_family=\"monospace\"><span foreground=\"{color}\" font_size=\"14\">{}</span>\n<span foreground=\"#cbd5e1\" font_size=\"9\">{}</span></span>",
+        escape(primary),
+        escape(secondary)
+    )
+}
+
+fn color_for_remaining(seconds: u64) -> &'static str {
+    match seconds {
+        0..=1799 => "#ff453a",
+        1800..=3599 => "#ff9f0a",
+        3600..=7199 => "#ffd60a",
+        _ => "#30d158",
+    }
+}
+
+fn run_standalone_timer(label: &Label, mode: String, duration: u64) {
+    let is_countdown = mode == "countdown";
+    let mut remaining = duration;
+    set_standalone_markup(label, is_countdown, remaining);
+
+    let label = label.clone();
+    glib::timeout_add_local(Duration::from_secs(1), move || {
+        if is_countdown {
+            remaining = remaining.saturating_sub(1);
+        } else {
+            remaining += 1;
+        }
+
+        set_standalone_markup(&label, is_countdown, remaining);
+        ControlFlow::Continue
+    });
+}
+
+fn set_standalone_markup(label: &Label, is_countdown: bool, seconds: u64) {
+    let prefix = if is_countdown { "Time left" } else { "Time" };
+    label.set_markup(&markup(
+        color_for_remaining(seconds),
+        &format!("{prefix}: {}", format_time(seconds)),
+        "standalone",
+    ));
+}
+
+fn parse_args() -> Args {
+    let mut state_file = None;
     let mut mode = String::from("countdown");
     let mut duration = 3600u64;
     let mut position = String::from("top-right");
 
+    let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--mode" => {
+            "--state-file" => {
                 i += 1;
                 if i < args.len() {
-                    let val = args[i].as_str();
-                    if val == "countdown" || val == "elapsed" {
-                        mode = val.to_string();
-                    } else {
-                        eprintln!("Unknown mode '{}'. Using 'countdown'.", val);
-                    }
+                    state_file = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--mode" => {
+                i += 1;
+                if i < args.len() && matches!(args[i].as_str(), "countdown" | "elapsed") {
+                    mode = args[i].clone();
                 }
             }
             "--duration" => {
                 i += 1;
                 if i < args.len() {
-                    if let Ok(v) = args[i].parse::<u64>() {
-                        duration = v;
-                    } else {
-                        eprintln!(
-                            "Invalid duration '{}'. Using default 3600.",
-                            args[i]
-                        );
-                    }
+                    duration = args[i].parse().unwrap_or(duration);
                 }
             }
             "--position" => {
                 i += 1;
-                if i < args.len() {
-                    let val = args[i].as_str();
-                    match val {
-                        "top-right" | "top-left" | "bottom-right" | "bottom-left" => {
-                            position = val.to_string();
-                        }
-                        _ => {
-                            eprintln!(
-                                "Unknown position '{}'. Using 'top-right'.",
-                                val
-                            );
-                        }
-                    }
+                if i < args.len()
+                    && matches!(
+                        args[i].as_str(),
+                        "top-right" | "top-left" | "bottom-right" | "bottom-left"
+                    )
+                {
+                    position = args[i].clone();
                 }
             }
-            _ => {
-                // Ignore unknown arguments
-            }
+            _ => {}
         }
         i += 1;
     }
 
-    (mode, duration, position)
+    Args {
+        state_file,
+        mode,
+        duration,
+        position,
+    }
 }
 
-/// Format seconds into HH:MM:SS.
 fn format_time(total_seconds: u64) -> String {
     let h = total_seconds / 3600;
     let m = (total_seconds % 3600) / 60;
     let s = total_seconds % 60;
-    format!("{:02}:{:02}:{:02}", h, m, s)
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
-/// Lock the screen via qdbus6 (KDE Plasma).
-fn lock_screen() -> Result<(), String> {
-    let output = Command::new("qdbus6")
-        .args(&[
-            "org.freedesktop.ScreenSaver",
-            "/ScreenSaver",
-            "org.freedesktop.ScreenSaver.Lock",
-        ])
-        .output()
-        .map_err(|e| format!("qdbus6 error: {}", e))?;
+fn escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Lock failed: {}", stderr.trim()));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_time_as_hh_mm_ss() {
+        assert_eq!(format_time(0), "00:00:00");
+        assert_eq!(format_time(3_661), "01:01:01");
+        assert_eq!(format_time(86_400), "24:00:00");
     }
 
-    Ok(())
+    #[test]
+    fn escapes_markup_sensitive_characters() {
+        assert_eq!(escape("a<&>b"), "a&lt;&amp;&gt;b");
+    }
 }

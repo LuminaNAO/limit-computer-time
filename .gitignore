@@ -1,0 +1,10 @@
+/target/
+target/
+**/target/
+
+# Local test binaries and generated docs.
+timer-overlay/overlay-test
+timer-overlay/overlay-test-top
+
+# Runtime files created when testing locally.
+*.log

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "lct",
     "timer-overlay",
     "limit-computer-time-tui",
 ]

@@ -3,78 +3,91 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{Context, Result};
-use dialoguer::{Input, Select};
+use dialoguer::{Confirm, Input, Select};
 use serde::{Deserialize, Serialize};
 
-const CONFIG_DIR: &str = "limit-computer-time";
+const CONFIG_DIR: &str = "lct";
 const CONFIG_FILE: &str = "config.toml";
+const SERVICE_NAME: &str = "lct.service";
+const MAX_DAILY_MINUTES: u64 = 24 * 60;
+
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
+struct Config {
+    #[serde(default)]
+    time: TimeConfig,
+    #[serde(default)]
+    reset: ResetConfig,
+    #[serde(default)]
+    overlay: OverlayConfig,
+    #[serde(default)]
+    audio: AudioConfig,
+    #[serde(default)]
+    lock: LockConfig,
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-struct Config {
-    mode: String,
-    duration_minutes: u64,
-    position: String,
-    autostart_enabled: bool,
+struct TimeConfig {
+    daily_hours: u64,
+    daily_minutes: u64,
 }
 
-impl Default for Config {
+impl Default for TimeConfig {
     fn default() -> Self {
         Self {
-            mode: "countdown".into(),
-            duration_minutes: 60,
-            position: "top-right".into(),
-            autostart_enabled: false,
+            daily_hours: 5,
+            daily_minutes: 0,
         }
     }
 }
 
-fn config_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
-        .join(CONFIG_DIR)
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct ResetConfig {
+    mode: String,
 }
 
-fn config_path() -> PathBuf {
-    config_dir().join(CONFIG_FILE)
-}
-
-fn load_config() -> Config {
-    match fs::read_to_string(config_path()) {
-        Ok(content) => match toml::from_str::<Config>(&content) {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                eprintln!("Warning: failed to parse config: {e}. Using defaults.");
-                Config::default()
-            }
-        },
-        Err(_) => Config::default(),
-    }
-}
-
-fn save_config(cfg: &Config) -> Result<()> {
-    let dir = config_dir();
-    fs::create_dir_all(&dir).context("Failed to create config directory")?;
-    let content =
-        toml::to_string_pretty(cfg).context("Failed to serialize config")?;
-    fs::write(config_path(), content).context("Failed to write config file")?;
-    Ok(())
-}
-
-fn find_timer_overlay_path() -> String {
-    // Prefer project-local binary if it exists
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(|p| p.join("target").join("debug").join("timer-overlay"));
-
-    if let Some(ref p) = base {
-        if p.exists() {
-            return p.to_string_lossy().into_owned();
+impl Default for ResetConfig {
+    fn default() -> Self {
+        Self {
+            mode: "midnight".to_string(),
         }
     }
+}
 
-    // Fallback: rely on PATH
-    "timer-overlay".into()
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct OverlayConfig {
+    enabled: bool,
+    position: String,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: "top-right".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct AudioConfig {
+    enabled: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct LockConfig {
+    grace_seconds: u64,
+}
+
+impl Default for LockConfig {
+    fn default() -> Self {
+        Self { grace_seconds: 30 }
+    }
 }
 
 fn main() -> Result<()> {
@@ -85,11 +98,14 @@ fn main() -> Result<()> {
 
     loop {
         let options = vec![
-            "Set timer mode",
-            "Set duration (minutes)",
+            "Set daily time budget",
             "Set overlay position",
-            "Enable/disable autostart",
-            "Test timer now",
+            "Enable/disable overlay",
+            "Enable/disable audio cues",
+            "Set expired unlock grace period",
+            "Enable/disable autostart service",
+            "Start service now",
+            "Stop service now",
             "Exit",
         ];
 
@@ -100,113 +116,15 @@ fn main() -> Result<()> {
             .interact()?;
 
         match selection {
-            0 => {
-                // Set timer mode
-                println!("\nCurrent mode: {}", cfg.mode);
-                let modes = vec!["countdown", "elapsed"];
-                let idx = Select::new()
-                    .with_prompt("Select mode")
-                    .items(&modes)
-                    .default(if cfg.mode == "countdown" { 0 } else { 1 })
-                    .interact()?;
-                cfg.mode = modes[idx].to_string();
-                save_config(&cfg)?;
-                println!("Mode set to: {}", cfg.mode);
-            }
-            1 => {
-                // Set duration (minutes)
-                println!("\nCurrent duration: {} minutes", cfg.duration_minutes);
-                let input: u64 = Input::new()
-                    .with_prompt("Enter duration in minutes")
-                    .default(cfg.duration_minutes)
-                    .interact_text()?;
-                cfg.duration_minutes = input;
-                save_config(&cfg)?;
-                println!("Duration set to: {} minutes", cfg.duration_minutes);
-            }
-            2 => {
-                // Set overlay position
-                println!("\nCurrent position: {}", cfg.position);
-                let positions = vec![
-                    "top-right",
-                    "top-left",
-                    "bottom-right",
-                    "bottom-left",
-                ];
-                let default_idx = positions
-                    .iter()
-                    .position(|p| *p == cfg.position)
-                    .unwrap_or(0);
-                let idx = Select::new()
-                    .with_prompt("Select position")
-                    .items(&positions)
-                    .default(default_idx)
-                    .interact()?;
-                cfg.position = positions[idx].to_string();
-                save_config(&cfg)?;
-                println!("Position set to: {}", cfg.position);
-            }
-            3 => {
-                // Enable/disable autostart
-                if cfg.autostart_enabled {
-                    println!("\nAutostart is currently ENABLED.");
-                    let confirm = dialoguer::Confirm::new()
-                        .with_prompt("Disable autostart?")
-                        .default(false)
-                        .interact()?;
-                    if confirm {
-                        remove_autostart()?;
-                        cfg.autostart_enabled = false;
-                        save_config(&cfg)?;
-                        println!("Autostart disabled.");
-                    }
-                } else {
-                    println!("\nAutostart is currently DISABLED.");
-                    let confirm = dialoguer::Confirm::new()
-                        .with_prompt("Enable autostart?")
-                        .default(true)
-                        .interact()?;
-                    if confirm {
-                        match install_autostart(&cfg) {
-                            Ok(()) => {
-                                cfg.autostart_enabled = true;
-                                save_config(&cfg)?;
-                                println!("Autostart enabled.");
-                            }
-                            Err(e) => {
-                                eprintln!("Failed to enable autostart: {e}");
-                            }
-                        }
-                    }
-                }
-            }
-            4 => {
-                // Test timer now (1 minute)
-                println!("\nStarting a test timer for 1 minute...");
-                let bin = find_timer_overlay_path();
-                let duration_secs = 60u64;
-
-                let status = Command::new(&bin)
-                    .arg("--mode")
-                    .arg(&cfg.mode)
-                    .arg("--duration")
-                    .arg(duration_secs.to_string())
-                    .arg("--position")
-                    .arg(&cfg.position)
-                    .status()
-                    .unwrap_or_else(|e| {
-                        eprintln!("Failed to start timer-overlay: {e}");
-                        std::process::exit(1);
-                    });
-
-                if !status.success() {
-                    eprintln!(
-                        "timer-overlay exited with code: {:?}",
-                        status.code()
-                    );
-                }
-            }
-            5 => {
+            0 => set_daily_budget(&mut cfg)?,
+            1 => set_overlay_position(&mut cfg)?,
+            2 => toggle_overlay(&mut cfg)?,
+            3 => toggle_audio(&mut cfg)?,
+            4 => set_grace_period(&mut cfg)?,
+            5 => toggle_autostart()?,
+            6 => start_service()?,
+            7 => stop_service()?,
+            8 => {
                 println!("Goodbye!");
                 break;
             }
@@ -219,106 +137,237 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn set_daily_budget(cfg: &mut Config) -> Result<()> {
+    println!(
+        "\nCurrent budget: {}h {}m",
+        cfg.time.daily_hours, cfg.time.daily_minutes
+    );
+    let hours: u64 = Input::new()
+        .with_prompt("Daily hours")
+        .default(cfg.time.daily_hours)
+        .validate_with(|value: &u64| -> Result<(), &str> {
+            if *value <= 24 {
+                Ok(())
+            } else {
+                Err("hours must be 0-24")
+            }
+        })
+        .interact_text()?;
+    let minutes: u64 = Input::new()
+        .with_prompt("Daily minutes")
+        .default(cfg.time.daily_minutes)
+        .validate_with(|value: &u64| -> Result<(), &str> {
+            if *value < 60 {
+                Ok(())
+            } else {
+                Err("minutes must be 0-59")
+            }
+        })
+        .interact_text()?;
+
+    let total_minutes = hours.saturating_mul(60).saturating_add(minutes);
+    if !(1..=MAX_DAILY_MINUTES).contains(&total_minutes) {
+        anyhow::bail!("daily budget must be between 1 minute and 24 hours");
+    }
+
+    cfg.time.daily_hours = hours;
+    cfg.time.daily_minutes = minutes;
+    save_config(cfg)?;
+    println!("Budget set to: {hours}h {minutes}m");
+    Ok(())
+}
+
+fn set_overlay_position(cfg: &mut Config) -> Result<()> {
+    println!("\nCurrent position: {}", cfg.overlay.position);
+    let positions = vec!["top-right", "top-left", "bottom-right", "bottom-left"];
+    let default_idx = positions
+        .iter()
+        .position(|p| *p == cfg.overlay.position)
+        .unwrap_or(0);
+    let idx = Select::new()
+        .with_prompt("Select position")
+        .items(&positions)
+        .default(default_idx)
+        .interact()?;
+    cfg.overlay.position = positions[idx].to_string();
+    save_config(cfg)?;
+    println!("Position set to: {}", cfg.overlay.position);
+    Ok(())
+}
+
+fn toggle_overlay(cfg: &mut Config) -> Result<()> {
+    cfg.overlay.enabled = Confirm::new()
+        .with_prompt("Show countdown overlay?")
+        .default(cfg.overlay.enabled)
+        .interact()?;
+    save_config(cfg)?;
+    println!("Overlay enabled: {}", cfg.overlay.enabled);
+    Ok(())
+}
+
+fn toggle_audio(cfg: &mut Config) -> Result<()> {
+    cfg.audio.enabled = Confirm::new()
+        .with_prompt("Enable audio cues?")
+        .default(cfg.audio.enabled)
+        .interact()?;
+    save_config(cfg)?;
+    println!("Audio enabled: {}", cfg.audio.enabled);
+    Ok(())
+}
+
+fn set_grace_period(cfg: &mut Config) -> Result<()> {
+    println!("\nCurrent grace period: {} seconds", cfg.lock.grace_seconds);
+    let seconds: u64 = Input::new()
+        .with_prompt("Seconds before relock after expired unlock")
+        .default(cfg.lock.grace_seconds)
+        .interact_text()?;
+    cfg.lock.grace_seconds = seconds;
+    save_config(cfg)?;
+    println!("Grace period set to: {seconds} seconds");
+    Ok(())
+}
+
+fn toggle_autostart() -> Result<()> {
+    if service_path().exists() {
+        println!("\nAutostart is currently ENABLED.");
+        if Confirm::new()
+            .with_prompt("Disable autostart?")
+            .default(false)
+            .interact()?
+        {
+            remove_autostart()?;
+            println!("Autostart disabled.");
+        }
+    } else {
+        println!("\nAutostart is currently DISABLED.");
+        if Confirm::new()
+            .with_prompt("Enable autostart?")
+            .default(true)
+            .interact()?
+        {
+            install_autostart()?;
+            println!("Autostart enabled.");
+        }
+    }
+
+    Ok(())
+}
+
+fn config_dir() -> PathBuf {
+    home_dir().join(".config").join(CONFIG_DIR)
+}
+
+fn config_path() -> PathBuf {
+    config_dir().join(CONFIG_FILE)
+}
+
+fn load_config() -> Config {
+    match fs::read_to_string(config_path()) {
+        Ok(content) => toml::from_str::<Config>(&content).unwrap_or_else(|e| {
+            eprintln!("Warning: failed to parse config: {e}. Using defaults.");
+            Config::default()
+        }),
+        Err(_) => Config::default(),
+    }
+}
+
+fn save_config(cfg: &Config) -> Result<()> {
+    fs::create_dir_all(config_dir()).context("Failed to create config directory")?;
+    let content = toml::to_string_pretty(cfg).context("Failed to serialize config")?;
+    fs::write(config_path(), content).context("Failed to write config file")?;
+    Ok(())
+}
+
 fn systemd_user_dir() -> PathBuf {
-    config_dir()
-        .parent()
-        .unwrap()
-        .join("systemd")
-        .join("user")
+    home_dir().join(".config").join("systemd").join("user")
 }
 
-fn autostart_dir() -> PathBuf {
-    config_dir()
-        .parent()
-        .unwrap()
-        .join("autostart")
+fn service_path() -> PathBuf {
+    systemd_user_dir().join(SERVICE_NAME)
 }
 
-fn install_autostart(cfg: &Config) -> Result<()> {
-    let duration_secs = cfg.duration_minutes * 60;
-    let bin = find_timer_overlay_path();
+fn install_autostart() -> Result<()> {
+    fs::create_dir_all(systemd_user_dir()).context("Failed to create systemd user directory")?;
+    let bin = find_binary("lct");
 
-    // Prefer systemd user service if directory exists
-    if systemd_user_dir().exists() {
-        fs::create_dir_all(systemd_user_dir())?;
-
-        let service_content = format!(
-            r#"[Unit]
-Description=Limit Computer Time - Timer Overlay
+    let service_content = format!(
+        r#"[Unit]
+Description=Limit Computer Time
 After=graphical-session.target
 
 [Service]
-ExecStart={bin} --mode {mode} --duration {duration} --position {pos}
+ExecStart={bin}
 Restart=on-failure
-RestartSec=3
+RestartSec=5
 
 [Install]
 WantedBy=default.target
 "#,
-            bin = bin,
-            mode = cfg.mode,
-            duration = duration_secs,
-            pos = cfg.position,
-        );
-
-        let service_path = systemd_user_dir()
-            .join("limit-computer-time.service");
-        fs::write(&service_path, service_content)?;
-
-        // Try to enable the service (non-critical)
-        let _ = Command::new("systemctl")
-            .args(&["--user", "daemon-reload"])
-            .status();
-        let _ = Command::new("systemctl")
-            .args(&["--user", "enable", "--now", "limit-computer-time.service"])
-            .status();
-
-        return Ok(());
-    }
-
-    // Fallback: XDG autostart desktop entry
-    fs::create_dir_all(autostart_dir())?;
-
-    let desktop_content = format!(
-        r#"[Desktop Entry]
-Type=Application
-Name=Limit Computer Time
-Comment=Timer overlay that locks the screen when time expires
-Exec={bin} --mode {mode} --duration {duration} --position {pos}
-Hidden=false
-NoDisplay=false
-X-GNOME-Autostart-enabled=true
-"#,
-        bin = bin,
-        mode = cfg.mode,
-        duration = duration_secs,
-        pos = cfg.position,
     );
 
-    let desktop_path = autostart_dir().join("limit-computer-time.desktop");
-    fs::write(desktop_path, desktop_content)?;
+    fs::write(service_path(), service_content).context("Failed to write systemd service")?;
+    run_systemctl(&["daemon-reload"])?;
+    run_systemctl(&["enable", "--now", SERVICE_NAME])?;
     Ok(())
 }
 
 fn remove_autostart() -> Result<()> {
-    // Remove systemd user service if present
-    let service_path = systemd_user_dir()
-        .join("limit-computer-time.service");
-    if service_path.exists() {
-        let _ = Command::new("systemctl")
-            .args(&["--user", "disable", "--now", "limit-computer-time.service"])
-            .status();
-        let _ = Command::new("systemctl")
-            .args(&["--user", "daemon-reload"])
-            .status();
-        fs::remove_file(service_path).ok();
-    }
-
-    // Remove desktop autostart if present
-    let desktop_path = autostart_dir().join("limit-computer-time.desktop");
-    if desktop_path.exists() {
-        fs::remove_file(desktop_path).ok();
+    if service_path().exists() {
+        let _ = run_systemctl(&["disable", "--now", SERVICE_NAME]);
+        fs::remove_file(service_path()).context("Failed to remove systemd service")?;
+        run_systemctl(&["daemon-reload"])?;
     }
 
     Ok(())
+}
+
+fn start_service() -> Result<()> {
+    if !service_path().exists() {
+        install_autostart()?;
+    } else {
+        run_systemctl(&["daemon-reload"])?;
+        run_systemctl(&["start", SERVICE_NAME])?;
+    }
+    println!("Service started.");
+    Ok(())
+}
+
+fn stop_service() -> Result<()> {
+    run_systemctl(&["stop", SERVICE_NAME])?;
+    println!("Service stopped.");
+    Ok(())
+}
+
+fn run_systemctl(args: &[&str]) -> Result<()> {
+    let status = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .status()
+        .context("Failed to run systemctl --user")?;
+
+    if !status.success() {
+        anyhow::bail!("systemctl --user {} failed", args.join(" "));
+    }
+
+    Ok(())
+}
+
+fn find_binary(name: &str) -> String {
+    if let Ok(current) = std::env::current_exe() {
+        if let Some(dir) = current.parent() {
+            let sibling = dir.join(name);
+            if sibling.exists() {
+                return sibling.to_string_lossy().into_owned();
+            }
+        }
+    }
+
+    name.to_string()
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."))
 }
