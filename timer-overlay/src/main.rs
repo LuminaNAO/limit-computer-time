@@ -57,8 +57,10 @@ fn main() {
     let label = Label::new(None);
     label.style_context().add_class("lct-overlay-label");
     label.set_use_markup(true);
+    label.set_justify(gtk::Justification::Center);
     label.set_xalign(0.5);
     label.set_yalign(0.5);
+    label.set_size_request(170, 38);
     label.set_margin_top(8);
     label.set_margin_bottom(8);
     label.set_margin_start(10);
@@ -179,7 +181,7 @@ fn markup_for_state(state: &TimerState) -> String {
 
 fn markup(color: &str, primary: &str, secondary: &str) -> String {
     format!(
-        "<span font_family=\"monospace\"><span foreground=\"{color}\" font_size=\"14\">{}</span>\n<span foreground=\"#cbd5e1\" font_size=\"9\">{}</span></span>",
+        "<span font_desc=\"monospace 14\" weight=\"bold\" foreground=\"{color}\">{}</span>\n<span font_desc=\"monospace 9\" foreground=\"#cbd5e1\">{}</span>",
         escape(primary),
         escape(secondary)
     )
