@@ -13,6 +13,7 @@ const OVERLAY_DESKTOP_FILE: &str = "lct-overlay.desktop";
 const OVERLAY_PID_FILE: &str = "overlay.pid";
 const PLASMA_DESKTOP_SHELL_PACKAGE: &str = "org.kde.plasma.desktop";
 const LEGACY_LCT_LOCKSCREEN_PACKAGE: &str = "org.lct.lockscreen.desktop";
+const QML_XHR_ENV_FILE: &str = "lct.conf";
 const MAX_DAILY_MINUTES: u64 = 24 * 60;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -340,6 +341,7 @@ fn install_lock_screen_timer() -> Result<()> {
     let lockscreen_dir = target_package.join("contents").join("lockscreen");
     write_lct_timer_qml(&lockscreen_dir)?;
     inject_lct_timer(&lockscreen_dir.join("LockScreenUi.qml"))?;
+    install_qml_xhr_env()?;
     refresh_kde_package_cache();
 
     println!(
@@ -350,7 +352,11 @@ fn install_lock_screen_timer() -> Result<()> {
         "Injected timer into {}.",
         lockscreen_dir.join("LockScreenUi.qml").display()
     );
-    println!("Lock the screen again to test it. If Plasma has cached the shell package, log out and back in once.");
+    println!(
+        "Wrote {} to allow QML to read state.json on the lock screen.",
+        qml_xhr_env_path().display()
+    );
+    println!("Log out and back in once for the environment change to take effect, then lock the screen to test.");
 
     Ok(())
 }
@@ -370,9 +376,38 @@ fn remove_lock_screen_timer() -> Result<()> {
     }
 
     remove_legacy_lockscreen_package()?;
+    remove_qml_xhr_env()?;
     refresh_kde_package_cache();
 
     println!("If Plasma has cached the shell package, log out and back in once.");
+    Ok(())
+}
+
+fn qml_xhr_env_dir() -> PathBuf {
+    home_dir().join(".config").join("environment.d")
+}
+
+fn qml_xhr_env_path() -> PathBuf {
+    qml_xhr_env_dir().join(QML_XHR_ENV_FILE)
+}
+
+fn install_qml_xhr_env() -> Result<()> {
+    let dir = qml_xhr_env_dir();
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("Failed to create {}", dir.display()))?;
+    fs::write(
+        qml_xhr_env_path(),
+        "QML_XHR_ALLOW_FILE_READ=1\n",
+    )
+    .with_context(|| format!("Failed to write {}", qml_xhr_env_path().display()))
+}
+
+fn remove_qml_xhr_env() -> Result<()> {
+    let path = qml_xhr_env_path();
+    if path.exists() {
+        fs::remove_file(&path)
+            .with_context(|| format!("Failed to remove {}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -609,12 +644,11 @@ Item {{
     id: lctTimer
 
     readonly property string stateUrl: "{state_url}"
-    property string mainText: ""
-    property string subText: ""
+    property string mainText: "LCT"
+    property string subText: "waiting for state"
 
     implicitWidth: timerColumn.implicitWidth
     implicitHeight: timerColumn.implicitHeight
-    visible: mainText.length > 0
 
     function pad(value) {{
         return value < 10 ? "0" + value : "" + value;
@@ -634,8 +668,8 @@ Item {{
             xhr.open("GET", stateUrl, false);
             xhr.send();
             if (xhr.status !== 0 && xhr.status !== 200) {{
-                mainText = "";
-                subText = "";
+                mainText = "LCT";
+                subText = "state unavailable";
                 return;
             }}
 
@@ -648,8 +682,8 @@ Item {{
                 subText = state.locked ? "paused while locked" : (state.message || "remaining");
             }}
         }} catch (error) {{
-            mainText = "";
-            subText = "";
+            mainText = "LCT";
+            subText = "read error";
         }}
     }}
 
