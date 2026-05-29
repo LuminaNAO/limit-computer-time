@@ -5,7 +5,7 @@ use std::time::Duration;
 use glib::{self, ControlFlow, Propagation};
 use gtk::gdk;
 use gtk::prelude::*;
-use gtk::{Label, Window, WindowType};
+use gtk::{CssProvider, EventBox, Label, StyleContext, Window, WindowType};
 use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use serde::Deserialize;
 
@@ -49,8 +49,13 @@ fn main() {
     window.set_keyboard_mode(KeyboardMode::None);
 
     set_position(&window, &args.position);
+    install_css();
 
+    let container = EventBox::new();
+    container.style_context().add_class("lct-overlay");
+    container.set_size_request(190, 54);
     let label = Label::new(None);
+    label.style_context().add_class("lct-overlay-label");
     label.set_use_markup(true);
     label.set_xalign(0.5);
     label.set_yalign(0.5);
@@ -70,8 +75,10 @@ fn main() {
         run_standalone_timer(&label, args.mode, args.duration);
     }
 
-    window.add(&label);
+    container.add(&label);
+    window.add(&container);
     window.show_all();
+    eprintln!("timer-overlay running at {}", args.position);
 
     window.connect_delete_event(|_, _: &gdk::Event| {
         eprintln!("Ignoring timer-overlay close request");
@@ -79,6 +86,34 @@ fn main() {
     });
 
     gtk::main();
+}
+
+fn install_css() {
+    let css = CssProvider::new();
+    if let Err(e) = css.load_from_data(
+        b"
+        .lct-overlay {
+            background-color: rgba(12, 17, 23, 0.88);
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            border-radius: 6px;
+        }
+
+        .lct-overlay-label {
+            padding: 2px;
+        }
+        ",
+    ) {
+        eprintln!("Failed to load overlay CSS: {e}");
+        return;
+    }
+
+    if let Some(screen) = gdk::Screen::default() {
+        StyleContext::add_provider_for_screen(
+            &screen,
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
 }
 
 fn set_position(window: &Window, position: &str) {
