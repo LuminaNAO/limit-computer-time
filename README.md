@@ -62,7 +62,16 @@ enabled = true
 
 [lock]
 grace_seconds = 5
+
+[stint]
+enabled = false
+max_stint_minutes = 120
+min_break_minutes = 60
 ```
+
+### Maximum stint mode
+
+Maximum stint mode is an optional limit on *continuous* desktop time, independent of the daily budget. When enabled, LCT counts the current stint while the screen is unlocked. When the stint reaches `max_stint_minutes` (2 hours by default), LCT locks the screen and enforces a break: every unlock during the break gets the usual grace period and then relocks, until `min_break_minutes` (1 hour by default) of away time has accumulated. Staying away long enough on your own — a voluntary lock — also satisfies the break and resets the stint, so you are not forced to lock again if you have already taken a long enough break. Suspend time counts toward a break. The stint resets at local midnight along with the daily budget. Enable and tune it from the TUI.
 
 Runtime state is persisted in `~/.config/lct/state.json`. The daemon rewrites this state once per second so the overlay can render without owning policy.
 
@@ -108,6 +117,7 @@ systemctl --user enable --now lct.service
 - The TUI has separate `Test time alert now` and `Test alarm now` actions so speech and alarm playback can be checked independently.
 - Locks the desktop at zero using KDE ScreenSaver D-Bus, with `loginctl lock-session` as fallback.
 - After expiration, every unlock starts `lock.grace_seconds`; when it reaches zero, LCT locks again.
+- When maximum stint mode is enabled, locks the desktop after `stint.max_stint_minutes` of continuous use and enforces a break of at least `stint.min_break_minutes` (relocking on early unlock) before the stint resets.
 
 ## Locking
 

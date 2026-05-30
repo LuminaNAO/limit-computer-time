@@ -15,6 +15,14 @@ struct TimerState {
     expired: bool,
     locked: bool,
     grace_remaining_seconds: u64,
+    #[serde(default)]
+    stint_enabled: bool,
+    #[serde(default)]
+    stint_remaining_seconds: u64,
+    #[serde(default)]
+    on_break: bool,
+    #[serde(default)]
+    break_remaining_seconds: u64,
     message: String,
 }
 
@@ -137,16 +145,34 @@ fn markup_for_state(state: &TimerState) -> String {
         return markup("#ff453a", "Time expired", &state.message);
     }
 
+    if state.on_break {
+        // If the user unlocked mid-break, show the relock countdown instead.
+        if state.grace_remaining_seconds > 0 {
+            return markup(
+                "#0a84ff",
+                &format!("Relock: {}", format_time(state.grace_remaining_seconds)),
+                &state.message,
+            );
+        }
+        return markup(
+            "#0a84ff",
+            &format!("Break: {}", format_time(state.break_remaining_seconds)),
+            &state.message,
+        );
+    }
+
     let color = color_for_remaining(state.remaining_seconds);
     let status = if state.locked {
-        "paused"
+        "paused".to_string()
+    } else if state.stint_enabled {
+        format!("stint {} left", format_time(state.stint_remaining_seconds))
     } else {
-        &state.message
+        state.message.clone()
     };
     markup(
         color,
         &format!("Time left: {}", format_time(state.remaining_seconds)),
-        status,
+        &status,
     )
 }
 

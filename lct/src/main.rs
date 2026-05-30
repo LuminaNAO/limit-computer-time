@@ -15,6 +15,8 @@ const CONFIG_FILE: &str = "config.toml";
 const STATE_FILE: &str = "state.json";
 const DEFAULT_DAILY_HOURS: u64 = 5;
 const DEFAULT_GRACE_SECONDS: u64 = 5;
+const DEFAULT_MAX_STINT_MINUTES: u64 = 120;
+const DEFAULT_MIN_BREAK_MINUTES: u64 = 60;
 const MAX_DAILY_MINUTES: u64 = 24 * 60;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -29,6 +31,8 @@ struct Config {
     audio: AudioConfig,
     #[serde(default)]
     lock: LockConfig,
+    #[serde(default)]
+    stint: StintConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +103,23 @@ impl Default for LockConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct StintConfig {
+    enabled: bool,
+    max_stint_minutes: u64,
+    min_break_minutes: u64,
+}
+
+impl Default for StintConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_stint_minutes: DEFAULT_MAX_STINT_MINUTES,
+            min_break_minutes: DEFAULT_MIN_BREAK_MINUTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct State {
     date: NaiveDate,
     #[serde(default)]
@@ -107,11 +128,22 @@ struct State {
     expired: bool,
     locked: bool,
     grace_remaining_seconds: u64,
+    #[serde(default)]
+    stint_enabled: bool,
+    #[serde(default)]
+    stint_budget_seconds: u64,
+    #[serde(default)]
+    stint_remaining_seconds: u64,
+    #[serde(default)]
+    on_break: bool,
+    #[serde(default)]
+    break_remaining_seconds: u64,
     message: String,
 }
 
 impl State {
     fn fresh(config: &Config, date: NaiveDate) -> Self {
+        let max_stint = config.max_stint_seconds();
         Self {
             date,
             daily_budget_seconds: config.daily_seconds(),
@@ -119,6 +151,11 @@ impl State {
             expired: false,
             locked: false,
             grace_remaining_seconds: 0,
+            stint_enabled: config.stint.enabled,
+            stint_budget_seconds: max_stint,
+            stint_remaining_seconds: max_stint,
+            on_break: false,
+            break_remaining_seconds: 0,
             message: "running".to_string(),
         }
     }
@@ -132,6 +169,14 @@ impl Config {
             .saturating_add(self.time.daily_minutes)
             .clamp(1, MAX_DAILY_MINUTES)
             * 60
+    }
+
+    fn max_stint_seconds(&self) -> u64 {
+        self.stint.max_stint_minutes.clamp(1, MAX_DAILY_MINUTES) * 60
+    }
+
+    fn min_break_seconds(&self) -> u64 {
+        self.stint.min_break_minutes.clamp(1, MAX_DAILY_MINUTES) * 60
     }
 }
 
@@ -177,6 +222,7 @@ fn main() -> Result<()> {
     let mut cue_state = CueState::new();
     let mut last_tick = Instant::now();
     let mut grace_deadline: Option<Instant> = None;
+    let mut away_streak_seconds: u64 = 0;
     let mut was_locked = is_screen_locked();
 
     loop {
@@ -186,8 +232,10 @@ fn main() -> Result<()> {
             state = State::fresh(&config, now_date);
             cue_state.reset();
             grace_deadline = None;
+            away_streak_seconds = 0;
         }
         apply_budget_change(&mut state, &config);
+        apply_stint_change(&mut state, &config);
 
         let locked = is_screen_locked();
         let now = Instant::now();
@@ -196,13 +244,31 @@ fn main() -> Result<()> {
 
         if state.expired {
             handle_expired(&config, &mut state, locked, was_locked, &mut grace_deadline);
+        } else if state.on_break {
+            handle_break(&config, &mut state, locked, was_locked, &mut grace_deadline, elapsed);
+            away_streak_seconds = 0;
         } else if locked {
             state.message = "paused while locked".to_string();
+            if state.stint_enabled {
+                // Staying away from an unlocked screen long enough counts as a
+                // voluntary break and clears the current stint, just like a
+                // forced break does.
+                away_streak_seconds = away_streak_seconds.saturating_add(elapsed.as_secs());
+                if away_streak_seconds >= config.min_break_seconds() {
+                    state.stint_remaining_seconds = config.max_stint_seconds();
+                    state.message = "break credited: stint reset".to_string();
+                }
+            }
         } else {
+            away_streak_seconds = 0;
             let previous_remaining = state.remaining_seconds;
             let decrement = elapsed_seconds_for_timer(elapsed);
             if decrement > 0 {
                 state.remaining_seconds = state.remaining_seconds.saturating_sub(decrement);
+                if state.stint_enabled {
+                    state.stint_remaining_seconds =
+                        state.stint_remaining_seconds.saturating_sub(decrement);
+                }
             }
             state.message = "running".to_string();
             handle_audio_cues(&config, &state, &mut cue_state, previous_remaining);
@@ -210,6 +276,12 @@ fn main() -> Result<()> {
             if state.remaining_seconds == 0 {
                 state.expired = true;
                 state.message = "time expired".to_string();
+                lock_screen();
+            } else if state.stint_enabled && state.stint_remaining_seconds == 0 {
+                state.on_break = true;
+                state.break_remaining_seconds = config.min_break_seconds();
+                state.message = "maximum stint reached: break time".to_string();
+                grace_deadline = None;
                 lock_screen();
             }
         }
@@ -276,6 +348,86 @@ fn handle_expired(
         lock_screen();
         *grace_deadline = None;
     }
+}
+
+fn apply_stint_change(state: &mut State, config: &Config) {
+    if !config.stint.enabled {
+        if state.stint_enabled {
+            state.stint_enabled = false;
+            state.on_break = false;
+            state.break_remaining_seconds = 0;
+        }
+        return;
+    }
+
+    let max_stint = config.max_stint_seconds();
+    if !state.stint_enabled {
+        state.stint_enabled = true;
+        state.stint_budget_seconds = max_stint;
+        state.stint_remaining_seconds = max_stint;
+        state.on_break = false;
+        state.break_remaining_seconds = 0;
+        return;
+    }
+
+    if state.stint_budget_seconds != max_stint {
+        state.stint_budget_seconds = max_stint;
+        state.stint_remaining_seconds = max_stint;
+        state.on_break = false;
+        state.break_remaining_seconds = 0;
+    }
+}
+
+fn handle_break(
+    config: &Config,
+    state: &mut State,
+    locked: bool,
+    was_locked: bool,
+    grace_deadline: &mut Option<Instant>,
+    elapsed: Duration,
+) {
+    if locked {
+        // Count real wall-clock time away, including suspend, toward the break.
+        let decrement = elapsed.as_secs().max(1);
+        state.break_remaining_seconds = state.break_remaining_seconds.saturating_sub(decrement);
+        state.grace_remaining_seconds = 0;
+        *grace_deadline = None;
+
+        if state.break_remaining_seconds == 0 {
+            state.on_break = false;
+            state.stint_remaining_seconds = config.max_stint_seconds();
+            state.message = "break complete: stint reset".to_string();
+        } else {
+            state.message = format!(
+                "break: {} until you can resume",
+                format_hms(state.break_remaining_seconds)
+            );
+        }
+        return;
+    }
+
+    // The user unlocked during a forced break: re-lock after the grace period.
+    if was_locked || grace_deadline.is_none() {
+        *grace_deadline = Some(Instant::now() + Duration::from_secs(config.lock.grace_seconds));
+    }
+
+    let deadline = grace_deadline.expect("grace deadline is set");
+    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+    state.grace_remaining_seconds = remaining;
+    state.message = format!("break: relocking in {remaining}s");
+
+    if remaining == 0 {
+        state.message = "break: take a break".to_string();
+        lock_screen();
+        *grace_deadline = None;
+    }
+}
+
+fn format_hms(total_seconds: u64) -> String {
+    let h = total_seconds / 3600;
+    let m = (total_seconds % 3600) / 60;
+    let s = total_seconds % 60;
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 fn elapsed_seconds_for_timer(elapsed: Duration) -> u64 {
@@ -579,5 +731,85 @@ mod tests {
         assert!(crossed_threshold(301, 300, 300));
         assert!(!crossed_threshold(299, 298, 300));
         assert!(!crossed_threshold(600, 599, 300));
+    }
+
+    fn stint_config(max_stint_minutes: u64, min_break_minutes: u64) -> Config {
+        let mut config = Config::default();
+        config.stint.enabled = true;
+        config.stint.max_stint_minutes = max_stint_minutes;
+        config.stint.min_break_minutes = min_break_minutes;
+        config
+    }
+
+    #[test]
+    fn enabling_stint_initializes_stint_state() {
+        let date = NaiveDate::from_ymd_opt(2026, 5, 30).unwrap();
+        let disabled = Config::default();
+        let mut state = State::fresh(&disabled, date);
+        assert!(!state.stint_enabled);
+
+        let enabled = stint_config(120, 60);
+        apply_stint_change(&mut state, &enabled);
+
+        assert!(state.stint_enabled);
+        assert_eq!(state.stint_remaining_seconds, 120 * 60);
+        assert!(!state.on_break);
+    }
+
+    #[test]
+    fn disabling_stint_clears_break() {
+        let date = NaiveDate::from_ymd_opt(2026, 5, 30).unwrap();
+        let enabled = stint_config(120, 60);
+        let mut state = State::fresh(&enabled, date);
+        state.on_break = true;
+        state.break_remaining_seconds = 600;
+
+        apply_stint_change(&mut state, &Config::default());
+
+        assert!(!state.stint_enabled);
+        assert!(!state.on_break);
+        assert_eq!(state.break_remaining_seconds, 0);
+    }
+
+    #[test]
+    fn changing_max_stint_refreshes_remaining() {
+        let date = NaiveDate::from_ymd_opt(2026, 5, 30).unwrap();
+        let config = stint_config(120, 60);
+        let mut state = State::fresh(&config, date);
+        state.stint_remaining_seconds = 5 * 60;
+
+        let changed = stint_config(90, 60);
+        apply_stint_change(&mut state, &changed);
+
+        assert_eq!(state.stint_budget_seconds, 90 * 60);
+        assert_eq!(state.stint_remaining_seconds, 90 * 60);
+    }
+
+    #[test]
+    fn break_counts_down_while_locked_and_resets_stint() {
+        let date = NaiveDate::from_ymd_opt(2026, 5, 30).unwrap();
+        let config = stint_config(120, 60);
+        let mut state = State::fresh(&config, date);
+        state.on_break = true;
+        state.break_remaining_seconds = 2;
+        state.stint_remaining_seconds = 0;
+        let mut grace_deadline = None;
+
+        handle_break(&config, &mut state, true, true, &mut grace_deadline, Duration::from_secs(5));
+
+        assert!(!state.on_break);
+        assert_eq!(state.break_remaining_seconds, 0);
+        assert_eq!(state.stint_remaining_seconds, 120 * 60);
+    }
+
+    #[test]
+    fn fresh_state_seeds_stint_from_config() {
+        let date = NaiveDate::from_ymd_opt(2026, 5, 30).unwrap();
+        let config = stint_config(120, 60);
+        let state = State::fresh(&config, date);
+
+        assert!(state.stint_enabled);
+        assert_eq!(state.stint_remaining_seconds, 120 * 60);
+        assert_eq!(state.stint_budget_seconds, 120 * 60);
     }
 }

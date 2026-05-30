@@ -28,6 +28,8 @@ struct Config {
     audio: AudioConfig,
     #[serde(default)]
     lock: LockConfig,
+    #[serde(default)]
+    stint: StintConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -95,6 +97,23 @@ impl Default for LockConfig {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct StintConfig {
+    enabled: bool,
+    max_stint_minutes: u64,
+    min_break_minutes: u64,
+}
+
+impl Default for StintConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_stint_minutes: 120,
+            min_break_minutes: 60,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct TimerState {
     remaining_seconds: u64,
@@ -104,6 +123,14 @@ struct TimerState {
     locked: bool,
     #[serde(default)]
     grace_remaining_seconds: u64,
+    #[serde(default)]
+    stint_enabled: bool,
+    #[serde(default)]
+    stint_remaining_seconds: u64,
+    #[serde(default)]
+    on_break: bool,
+    #[serde(default)]
+    break_remaining_seconds: u64,
 }
 
 fn read_state() -> Option<TimerState> {
@@ -116,6 +143,18 @@ fn format_time(total_seconds: u64) -> String {
     let m = (total_seconds % 3600) / 60;
     let s = total_seconds % 60;
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn format_minutes(total_minutes: u64) -> String {
+    let h = total_minutes / 60;
+    let m = total_minutes % 60;
+    if h > 0 && m > 0 {
+        format!("{h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h")
+    } else {
+        format!("{m}m")
+    }
 }
 
 fn main() -> Result<()> {
@@ -139,6 +178,8 @@ fn main() -> Result<()> {
             "Install/update lock screen timer",
             "Remove lock screen timer",
             "Set expired unlock grace period",
+            "Enable/disable maximum stint mode",
+            "Set maximum stint and minimum break",
             "Enable/disable autostart service",
             "Start service now",
             "Stop service now",
@@ -162,10 +203,12 @@ fn main() -> Result<()> {
             7 => install_lock_screen_timer()?,
             8 => remove_lock_screen_timer()?,
             9 => set_grace_period(&mut cfg)?,
-            10 => toggle_autostart()?,
-            11 => start_service()?,
-            12 => stop_service()?,
-            13 => {
+            10 => toggle_stint(&mut cfg)?,
+            11 => set_stint_limits(&mut cfg)?,
+            12 => toggle_autostart()?,
+            13 => start_service()?,
+            14 => stop_service()?,
+            15 => {
                 println!("Goodbye!");
                 break;
             }
@@ -192,6 +235,8 @@ fn print_current_settings(cfg: &Config) {
                 } else {
                     " (expired)".to_string()
                 }
+            } else if state.on_break {
+                " (on break)".to_string()
             } else if state.locked {
                 " (paused, screen locked)".to_string()
             } else {
@@ -202,6 +247,19 @@ fn print_current_settings(cfg: &Config) {
                 format_time(state.remaining_seconds),
                 status
             );
+            if state.stint_enabled {
+                if state.on_break {
+                    println!(
+                        "  Break remaining: {}",
+                        format_time(state.break_remaining_seconds)
+                    );
+                } else {
+                    println!(
+                        "  Stint remaining: {}",
+                        format_time(state.stint_remaining_seconds)
+                    );
+                }
+            }
         }
         None => println!("  Remaining today: unknown (daemon not running?)"),
     }
@@ -212,6 +270,15 @@ fn print_current_settings(cfg: &Config) {
     );
     println!("  Audio cues: {}", enabled_label(cfg.audio.enabled));
     println!("  Expired unlock grace: {}s", cfg.lock.grace_seconds);
+    if cfg.stint.enabled {
+        println!(
+            "  Maximum stint mode: enabled (max stint {}, min break {})",
+            format_minutes(cfg.stint.max_stint_minutes),
+            format_minutes(cfg.stint.min_break_minutes)
+        );
+    } else {
+        println!("  Maximum stint mode: disabled");
+    }
     println!(
         "  Autostart service: {}",
         installed_label(service_path().exists())
@@ -612,6 +679,74 @@ fn set_grace_period(cfg: &mut Config) -> Result<()> {
     Ok(())
 }
 
+fn toggle_stint(cfg: &mut Config) -> Result<()> {
+    cfg.stint.enabled = Confirm::new()
+        .with_prompt("Enable maximum stint mode (forced breaks)?")
+        .default(cfg.stint.enabled)
+        .interact()?;
+
+    if cfg.stint.enabled {
+        println!(
+            "Maximum stint mode enabled: max stint {}, minimum break {}.",
+            format_minutes(cfg.stint.max_stint_minutes),
+            format_minutes(cfg.stint.min_break_minutes)
+        );
+        println!("Use \"Set maximum stint and minimum break\" to change these.");
+    } else {
+        println!("Maximum stint mode disabled.");
+    }
+
+    save_config(cfg)?;
+    Ok(())
+}
+
+fn set_stint_limits(cfg: &mut Config) -> Result<()> {
+    println!(
+        "\nCurrent maximum stint: {} (suggested 2h)",
+        format_minutes(cfg.stint.max_stint_minutes)
+    );
+    let max_stint: u64 = Input::new()
+        .with_prompt("Maximum continuous stint (minutes)")
+        .default(cfg.stint.max_stint_minutes)
+        .validate_with(|value: &u64| -> Result<(), &str> {
+            if (1..=MAX_DAILY_MINUTES).contains(value) {
+                Ok(())
+            } else {
+                Err("stint must be between 1 minute and 24 hours")
+            }
+        })
+        .interact_text()?;
+
+    println!(
+        "Current minimum break: {} (suggested 1h)",
+        format_minutes(cfg.stint.min_break_minutes)
+    );
+    let min_break: u64 = Input::new()
+        .with_prompt("Minimum break (minutes)")
+        .default(cfg.stint.min_break_minutes)
+        .validate_with(|value: &u64| -> Result<(), &str> {
+            if (1..=MAX_DAILY_MINUTES).contains(value) {
+                Ok(())
+            } else {
+                Err("break must be between 1 minute and 24 hours")
+            }
+        })
+        .interact_text()?;
+
+    cfg.stint.max_stint_minutes = max_stint;
+    cfg.stint.min_break_minutes = min_break;
+    save_config(cfg)?;
+    println!(
+        "Maximum stint set to {}, minimum break set to {}.",
+        format_minutes(max_stint),
+        format_minutes(min_break)
+    );
+    if !cfg.stint.enabled {
+        println!("Note: maximum stint mode is currently disabled; enable it to apply these.");
+    }
+    Ok(())
+}
+
 fn toggle_autostart() -> Result<()> {
     if service_path().exists() {
         println!("\nAutostart is currently ENABLED.");
@@ -810,6 +945,9 @@ Item {{
             if (state.expired) {{
                 mainText = "TIME EXPIRED";
                 subText = state.message || "locked until reset";
+            }} else if (state.on_break) {{
+                mainText = "BREAK " + formatDuration(state.break_remaining_seconds);
+                subText = state.message || "break time";
             }} else {{
                 mainText = formatDuration(state.remaining_seconds);
                 subText = state.locked ? "paused while locked" : (state.message || "remaining");
