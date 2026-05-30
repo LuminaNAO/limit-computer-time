@@ -161,24 +161,51 @@ fn markup_for_state(state: &TimerState) -> String {
         );
     }
 
-    let color = color_for_remaining(state.remaining_seconds);
+    let day_color = color_for_remaining(state.remaining_seconds);
+
+    // With stint mode on, show two timers: daily time left and time until the
+    // next forced break.
+    if state.stint_enabled {
+        let day_line = format!("Day: {}", format_time(state.remaining_seconds));
+        let (break_line, break_color) = if state.locked {
+            ("Break in: paused".to_string(), "#9ca3af")
+        } else {
+            (
+                format!("Break in: {}", format_time(state.stint_remaining_seconds)),
+                color_for_remaining(state.stint_remaining_seconds),
+            )
+        };
+        return markup_two(day_color, &day_line, break_color, &break_line);
+    }
+
     let status = if state.locked {
-        "paused".to_string()
-    } else if state.stint_enabled {
-        format!("stint {} left", format_time(state.stint_remaining_seconds))
+        "paused"
     } else {
-        state.message.clone()
+        &state.message
     };
     markup(
-        color,
+        day_color,
         &format!("Time left: {}", format_time(state.remaining_seconds)),
-        &status,
+        status,
     )
 }
 
 fn markup(color: &str, primary: &str, secondary: &str) -> String {
     format!(
         "<span font_desc=\"monospace 14\" weight=\"bold\" foreground=\"{color}\">{}</span>\n<span font_desc=\"monospace 9\" foreground=\"#cbd5e1\">{}</span>",
+        escape(primary),
+        escape(secondary)
+    )
+}
+
+fn markup_two(
+    primary_color: &str,
+    primary: &str,
+    secondary_color: &str,
+    secondary: &str,
+) -> String {
+    format!(
+        "<span font_desc=\"monospace 14\" weight=\"bold\" foreground=\"{primary_color}\">{}</span>\n<span font_desc=\"monospace 12\" weight=\"bold\" foreground=\"{secondary_color}\">{}</span>",
         escape(primary),
         escape(secondary)
     )
