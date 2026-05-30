@@ -1,6 +1,6 @@
 [package]
 name = "limit-computer-time-tui"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 description = "Terminal configurator and installer for Limit Computer Time"
 license = "AGPL-3.0-or-later"
