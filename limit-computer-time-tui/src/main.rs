@@ -849,7 +849,8 @@ Item {{
 
     Timer {{
         interval: 1000
-        running: true
+        // Stop polling while the timer is faded out on an idle/black screen.
+        running: lctTimer.visible
         repeat: true
         triggeredOnStart: true
         onTriggered: lctTimer.refresh()
@@ -882,6 +883,16 @@ fn inject_lct_timer(lock_screen_ui_path: &Path) -> Result<()> {
     let injection = r#"        // LCT_LOCKSCREEN_TIMER_BEGIN
         LctTimer {
             z: 2
+            // Fade out with the rest of the lock screen UI when idle so the
+            // timer does not stay lit on a black screen (OLED burn-in).
+            opacity: lockScreenRoot.uiVisible ? 1 : 0
+            visible: opacity > 0
+            Behavior on opacity {
+                OpacityAnimator {
+                    duration: Kirigami.Units.veryLongDuration * 2
+                    easing.type: Easing.InOutQuad
+                }
+            }
             anchors {
                 right: parent.right
                 bottom: parent.bottom
