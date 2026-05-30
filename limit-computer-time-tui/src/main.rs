@@ -91,7 +91,7 @@ struct LockConfig {
 
 impl Default for LockConfig {
     fn default() -> Self {
-        Self { grace_seconds: 30 }
+        Self { grace_seconds: 5 }
     }
 }
 

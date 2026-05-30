@@ -2,7 +2,7 @@
 
 A daily-use timer for KDE Plasma on Wayland. LCT tracks a per-user daily desktop time budget, shows a small always-on-top countdown overlay, pauses while the screen is locked or the machine is suspended, and locks the desktop when time runs out.
 
-When the expired timer locks the screen, unlocking gives the user a configurable grace period, 30 seconds by default, before LCT locks the screen again. The budget resets at local midnight.
+When the expired timer locks the screen, unlocking gives the user a configurable grace period, 5 seconds by default, before LCT locks the screen again. The budget resets at local midnight.
 
 License: AGPL-3.0-or-later.
 
@@ -61,7 +61,7 @@ position = "bottom-right"
 enabled = true
 
 [lock]
-grace_seconds = 30
+grace_seconds = 5
 ```
 
 Runtime state is persisted in `~/.config/lct/state.json`. The daemon rewrites this state once per second so the overlay can render without owning policy.

@@ -14,7 +14,7 @@ const APP_DIR: &str = "lct";
 const CONFIG_FILE: &str = "config.toml";
 const STATE_FILE: &str = "state.json";
 const DEFAULT_DAILY_HOURS: u64 = 5;
-const DEFAULT_GRACE_SECONDS: u64 = 30;
+const DEFAULT_GRACE_SECONDS: u64 = 5;
 const MAX_DAILY_MINUTES: u64 = 24 * 60;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
