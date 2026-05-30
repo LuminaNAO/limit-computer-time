@@ -95,6 +95,29 @@ impl Default for LockConfig {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct TimerState {
+    remaining_seconds: u64,
+    #[serde(default)]
+    expired: bool,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    grace_remaining_seconds: u64,
+}
+
+fn read_state() -> Option<TimerState> {
+    let contents = fs::read_to_string(state_path()).ok()?;
+    serde_json::from_str(&contents).ok()
+}
+
+fn format_time(total_seconds: u64) -> String {
+    let h = total_seconds / 3600;
+    let m = (total_seconds % 3600) / 60;
+    let s = total_seconds % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
 fn main() -> Result<()> {
     println!("Limit Computer Time - Configuration");
     println!("==================================\n");
@@ -161,6 +184,27 @@ fn print_current_settings(cfg: &Config) {
         "  Daily budget: {}h {}m",
         cfg.time.daily_hours, cfg.time.daily_minutes
     );
+    match read_state() {
+        Some(state) => {
+            let status = if state.expired {
+                if state.grace_remaining_seconds > 0 {
+                    format!(" (expired, relock in {})", format_time(state.grace_remaining_seconds))
+                } else {
+                    " (expired)".to_string()
+                }
+            } else if state.locked {
+                " (paused, screen locked)".to_string()
+            } else {
+                String::new()
+            };
+            println!(
+                "  Remaining today: {}{}",
+                format_time(state.remaining_seconds),
+                status
+            );
+        }
+        None => println!("  Remaining today: unknown (daemon not running?)"),
+    }
     println!(
         "  Overlay: {} ({})",
         enabled_label(cfg.overlay.enabled),
