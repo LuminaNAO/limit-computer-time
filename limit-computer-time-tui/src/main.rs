@@ -15,9 +15,47 @@ const PLASMA_DESKTOP_SHELL_PACKAGE: &str = "org.kde.plasma.desktop";
 const LEGACY_LCT_LOCKSCREEN_PACKAGE: &str = "org.lct.lockscreen.desktop";
 const QML_XHR_ENV_FILE: &str = "lct.conf";
 const MAX_DAILY_MINUTES: u64 = 24 * 60;
+/// Bump when the on-disk config layout changes in a way that needs migration.
+const CONFIG_VERSION: u32 = 1;
 
-#[derive(Debug, Default, Serialize, Deserialize, Clone)]
+// Field-level serde defaults keep configs written by older versions loading
+// cleanly (missing keys fall back), while unknown keys from newer versions are
+// ignored. Keep these in sync with the daemon's defaults.
+fn default_config_version() -> u32 {
+    CONFIG_VERSION
+}
+fn default_daily_hours() -> u64 {
+    5
+}
+fn default_reset_mode() -> String {
+    "midnight".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_overlay_position() -> String {
+    "bottom-right".to_string()
+}
+fn default_grace_seconds() -> u64 {
+    5
+}
+fn default_min_grace_seconds() -> u64 {
+    2
+}
+fn default_recovery_seconds() -> u64 {
+    60
+}
+fn default_max_stint_minutes() -> u64 {
+    120
+}
+fn default_min_break_minutes() -> u64 {
+    60
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 struct Config {
+    #[serde(default = "default_config_version")]
+    version: u32,
     #[serde(default)]
     time: TimeConfig,
     #[serde(default)]
@@ -32,9 +70,25 @@ struct Config {
     stint: StintConfig,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            time: TimeConfig::default(),
+            reset: ResetConfig::default(),
+            overlay: OverlayConfig::default(),
+            audio: AudioConfig::default(),
+            lock: LockConfig::default(),
+            stint: StintConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct TimeConfig {
+    #[serde(default = "default_daily_hours")]
     daily_hours: u64,
+    #[serde(default)]
     daily_minutes: u64,
 }
 
@@ -49,6 +103,7 @@ impl Default for TimeConfig {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct ResetConfig {
+    #[serde(default = "default_reset_mode")]
     mode: String,
 }
 
@@ -62,7 +117,9 @@ impl Default for ResetConfig {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct OverlayConfig {
+    #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default = "default_overlay_position")]
     position: String,
 }
 
@@ -77,6 +134,7 @@ impl Default for OverlayConfig {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct AudioConfig {
+    #[serde(default = "default_true")]
     enabled: bool,
 }
 
@@ -88,19 +146,34 @@ impl Default for AudioConfig {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct LockConfig {
+    #[serde(default = "default_grace_seconds")]
     grace_seconds: u64,
+    #[serde(default)]
+    decline_enabled: bool,
+    #[serde(default = "default_min_grace_seconds")]
+    min_grace_seconds: u64,
+    #[serde(default = "default_recovery_seconds")]
+    recovery_seconds: u64,
 }
 
 impl Default for LockConfig {
     fn default() -> Self {
-        Self { grace_seconds: 5 }
+        Self {
+            grace_seconds: 5,
+            decline_enabled: false,
+            min_grace_seconds: 2,
+            recovery_seconds: 60,
+        }
     }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct StintConfig {
+    #[serde(default)]
     enabled: bool,
+    #[serde(default = "default_max_stint_minutes")]
     max_stint_minutes: u64,
+    #[serde(default = "default_min_break_minutes")]
     min_break_minutes: u64,
 }
 
@@ -157,8 +230,21 @@ fn format_minutes(total_minutes: u64) -> String {
     }
 }
 
+fn format_seconds(total_seconds: u64) -> String {
+    if total_seconds >= 60 && total_seconds % 60 == 0 {
+        format_minutes(total_seconds / 60)
+    } else if total_seconds >= 60 {
+        format!("{}m {}s", total_seconds / 60, total_seconds % 60)
+    } else {
+        format!("{total_seconds}s")
+    }
+}
+
 fn main() -> Result<()> {
-    println!("Limit Computer Time - Configuration");
+    println!(
+        "Limit Computer Time v{} - Configuration",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("==================================\n");
 
     check_dependencies();
@@ -178,6 +264,8 @@ fn main() -> Result<()> {
             "Install/update lock screen timer",
             "Remove lock screen timer",
             "Set expired unlock grace period",
+            "Enable/disable declining grace",
+            "Set declining grace limits",
             "Enable/disable maximum stint mode",
             "Set maximum stint and minimum break",
             "Enable/disable autostart service",
@@ -203,12 +291,14 @@ fn main() -> Result<()> {
             7 => install_lock_screen_timer()?,
             8 => remove_lock_screen_timer()?,
             9 => set_grace_period(&mut cfg)?,
-            10 => toggle_stint(&mut cfg)?,
-            11 => set_stint_limits(&mut cfg)?,
-            12 => toggle_autostart()?,
-            13 => start_service()?,
-            14 => stop_service()?,
-            15 => {
+            10 => toggle_declining_grace(&mut cfg)?,
+            11 => set_declining_grace_limits(&mut cfg)?,
+            12 => toggle_stint(&mut cfg)?,
+            13 => set_stint_limits(&mut cfg)?,
+            14 => toggle_autostart()?,
+            15 => start_service()?,
+            16 => stop_service()?,
+            17 => {
                 println!("Goodbye!");
                 break;
             }
@@ -222,7 +312,7 @@ fn main() -> Result<()> {
 }
 
 fn print_current_settings(cfg: &Config) {
-    println!("Current settings:");
+    println!("Current settings (LCT v{}):", env!("CARGO_PKG_VERSION"));
     println!(
         "  Daily budget: {}h {}m",
         cfg.time.daily_hours, cfg.time.daily_minutes
@@ -270,6 +360,15 @@ fn print_current_settings(cfg: &Config) {
     );
     println!("  Audio cues: {}", enabled_label(cfg.audio.enabled));
     println!("  Expired unlock grace: {}s", cfg.lock.grace_seconds);
+    if cfg.lock.decline_enabled {
+        println!(
+            "  Declining grace: enabled (floor {}s, recovery {})",
+            cfg.lock.min_grace_seconds,
+            format_seconds(cfg.lock.recovery_seconds)
+        );
+    } else {
+        println!("  Declining grace: disabled");
+    }
     if cfg.stint.enabled {
         println!(
             "  Maximum stint mode: enabled (max stint {}, min break {})",
@@ -676,6 +775,72 @@ fn set_grace_period(cfg: &mut Config) -> Result<()> {
     cfg.lock.grace_seconds = seconds;
     save_config(cfg)?;
     println!("Grace period set to: {seconds} seconds");
+    Ok(())
+}
+
+fn toggle_declining_grace(cfg: &mut Config) -> Result<()> {
+    cfg.lock.decline_enabled = Confirm::new()
+        .with_prompt("Enable declining grace (grace halves each time you unlock within it)?")
+        .default(cfg.lock.decline_enabled)
+        .interact()?;
+
+    if cfg.lock.decline_enabled {
+        println!(
+            "Declining grace enabled: starts at {}s, halves toward a {}s floor, recovers one step after {} locked.",
+            cfg.lock.grace_seconds,
+            cfg.lock.min_grace_seconds,
+            format_seconds(cfg.lock.recovery_seconds)
+        );
+        println!("Use \"Set declining grace limits\" to change the floor and recovery time.");
+    } else {
+        println!("Declining grace disabled; grace stays a flat {}s.", cfg.lock.grace_seconds);
+    }
+
+    save_config(cfg)?;
+    Ok(())
+}
+
+fn set_declining_grace_limits(cfg: &mut Config) -> Result<()> {
+    println!(
+        "\nGrace halves from the max ({}s) down to a floor, then recovers one bracket after staying locked a while.",
+        cfg.lock.grace_seconds
+    );
+
+    let floor: u64 = Input::new()
+        .with_prompt("Minimum grace floor (seconds)")
+        .default(cfg.lock.min_grace_seconds)
+        .validate_with(|value: &u64| -> Result<(), &str> {
+            if *value >= 1 {
+                Ok(())
+            } else {
+                Err("floor must be at least 1 second")
+            }
+        })
+        .interact_text()?;
+
+    let recovery: u64 = Input::new()
+        .with_prompt("Recovery time: seconds locked to step grace back up one bracket")
+        .default(cfg.lock.recovery_seconds)
+        .validate_with(|value: &u64| -> Result<(), &str> {
+            if *value >= 1 {
+                Ok(())
+            } else {
+                Err("recovery time must be at least 1 second")
+            }
+        })
+        .interact_text()?;
+
+    cfg.lock.min_grace_seconds = floor;
+    cfg.lock.recovery_seconds = recovery;
+    save_config(cfg)?;
+    println!(
+        "Declining grace floor set to {}s, recovery set to {}.",
+        floor,
+        format_seconds(recovery)
+    );
+    if !cfg.lock.decline_enabled {
+        println!("Note: declining grace is currently disabled; enable it to apply these.");
+    }
     Ok(())
 }
 

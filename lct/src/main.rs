@@ -15,12 +15,52 @@ const CONFIG_FILE: &str = "config.toml";
 const STATE_FILE: &str = "state.json";
 const DEFAULT_DAILY_HOURS: u64 = 5;
 const DEFAULT_GRACE_SECONDS: u64 = 5;
+const DEFAULT_MIN_GRACE_SECONDS: u64 = 2;
+const DEFAULT_RECOVERY_SECONDS: u64 = 60;
 const DEFAULT_MAX_STINT_MINUTES: u64 = 120;
 const DEFAULT_MIN_BREAK_MINUTES: u64 = 60;
 const MAX_DAILY_MINUTES: u64 = 24 * 60;
+/// Bump when the on-disk config layout changes in a way that needs migration.
+const CONFIG_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+// Field-level serde defaults so a config written by an older version (missing
+// whole sections or individual keys) still deserializes cleanly. Unknown keys
+// from a newer version are ignored, keeping forward compatibility too.
+fn default_config_version() -> u32 {
+    CONFIG_VERSION
+}
+fn default_daily_hours() -> u64 {
+    DEFAULT_DAILY_HOURS
+}
+fn default_reset_mode() -> String {
+    "midnight".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_overlay_position() -> String {
+    "bottom-right".to_string()
+}
+fn default_grace_seconds() -> u64 {
+    DEFAULT_GRACE_SECONDS
+}
+fn default_min_grace_seconds() -> u64 {
+    DEFAULT_MIN_GRACE_SECONDS
+}
+fn default_recovery_seconds() -> u64 {
+    DEFAULT_RECOVERY_SECONDS
+}
+fn default_max_stint_minutes() -> u64 {
+    DEFAULT_MAX_STINT_MINUTES
+}
+fn default_min_break_minutes() -> u64 {
+    DEFAULT_MIN_BREAK_MINUTES
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Config {
+    #[serde(default = "default_config_version")]
+    version: u32,
     #[serde(default)]
     time: TimeConfig,
     #[serde(default)]
@@ -35,9 +75,25 @@ struct Config {
     stint: StintConfig,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            time: TimeConfig::default(),
+            reset: ResetConfig::default(),
+            overlay: OverlayConfig::default(),
+            audio: AudioConfig::default(),
+            lock: LockConfig::default(),
+            stint: StintConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TimeConfig {
+    #[serde(default = "default_daily_hours")]
     daily_hours: u64,
+    #[serde(default)]
     daily_minutes: u64,
 }
 
@@ -52,6 +108,7 @@ impl Default for TimeConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ResetConfig {
+    #[serde(default = "default_reset_mode")]
     mode: String,
 }
 
@@ -65,7 +122,9 @@ impl Default for ResetConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OverlayConfig {
+    #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default = "default_overlay_position")]
     position: String,
 }
 
@@ -80,6 +139,7 @@ impl Default for OverlayConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AudioConfig {
+    #[serde(default = "default_true")]
     enabled: bool,
 }
 
@@ -91,21 +151,34 @@ impl Default for AudioConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LockConfig {
+    #[serde(default = "default_grace_seconds")]
     grace_seconds: u64,
+    #[serde(default)]
+    decline_enabled: bool,
+    #[serde(default = "default_min_grace_seconds")]
+    min_grace_seconds: u64,
+    #[serde(default = "default_recovery_seconds")]
+    recovery_seconds: u64,
 }
 
 impl Default for LockConfig {
     fn default() -> Self {
         Self {
             grace_seconds: DEFAULT_GRACE_SECONDS,
+            decline_enabled: false,
+            min_grace_seconds: DEFAULT_MIN_GRACE_SECONDS,
+            recovery_seconds: DEFAULT_RECOVERY_SECONDS,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StintConfig {
+    #[serde(default)]
     enabled: bool,
+    #[serde(default = "default_max_stint_minutes")]
     max_stint_minutes: u64,
+    #[serde(default = "default_min_break_minutes")]
     min_break_minutes: u64,
 }
 
@@ -124,10 +197,16 @@ struct State {
     date: NaiveDate,
     #[serde(default)]
     daily_budget_seconds: u64,
+    #[serde(default)]
     remaining_seconds: u64,
+    #[serde(default)]
     expired: bool,
+    #[serde(default)]
     locked: bool,
+    #[serde(default)]
     grace_remaining_seconds: u64,
+    #[serde(default)]
+    grace_level: u32,
     #[serde(default)]
     stint_enabled: bool,
     #[serde(default)]
@@ -138,6 +217,7 @@ struct State {
     on_break: bool,
     #[serde(default)]
     break_remaining_seconds: u64,
+    #[serde(default)]
     message: String,
 }
 
@@ -151,6 +231,7 @@ impl State {
             expired: false,
             locked: false,
             grace_remaining_seconds: 0,
+            grace_level: 0,
             stint_enabled: config.stint.enabled,
             stint_budget_seconds: max_stint,
             stint_remaining_seconds: max_stint,
@@ -177,6 +258,46 @@ impl Config {
 
     fn min_break_seconds(&self) -> u64 {
         self.stint.min_break_minutes.clamp(1, MAX_DAILY_MINUTES) * 60
+    }
+
+    /// Grace duration for the current decline level. With declining grace off,
+    /// this is always the flat configured grace.
+    fn grace_for_level(&self, level: u32) -> Duration {
+        if !self.lock.decline_enabled {
+            return Duration::from_secs(self.lock.grace_seconds);
+        }
+        let max = self.lock.grace_seconds as f64;
+        let floor = (self.lock.min_grace_seconds as f64).min(max);
+        let divisor = 2f64.powi(level.min(40) as i32);
+        Duration::from_secs_f64((max / divisor).max(floor))
+    }
+}
+
+/// In-memory bookkeeping for the relock grace countdown and the declining-grace
+/// escalate/recover logic. Not persisted; rebuilt from a clean slate on start.
+struct GracePolicy {
+    /// When the screen last (re)locked under enforcement.
+    locked_since: Option<Instant>,
+    /// Deadline at which an unlocked-but-expired session relocks.
+    deadline: Option<Instant>,
+    /// Whether this continuous locked stretch has already recovered a bracket.
+    recovered_this_lock: bool,
+    /// Set when the user unlocked quickly; consumed at the next relock to escalate.
+    pending_escalate: bool,
+}
+
+impl GracePolicy {
+    fn new() -> Self {
+        Self {
+            locked_since: None,
+            deadline: None,
+            recovered_this_lock: false,
+            pending_escalate: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
     }
 }
 
@@ -208,7 +329,7 @@ fn main() -> Result<()> {
 
     let _lock = acquire_instance_lock(&paths.config_dir.join("lct.lock"))?;
 
-    let mut config = load_config(&paths.config_path)?;
+    let mut config = load_and_migrate_config(&paths.config_path);
     let today = Local::now().date_naive();
     let mut state = load_state(&paths.state_path).unwrap_or_else(|| State::fresh(&config, today));
 
@@ -221,17 +342,21 @@ fn main() -> Result<()> {
 
     let mut cue_state = CueState::new();
     let mut last_tick = Instant::now();
-    let mut grace_deadline: Option<Instant> = None;
+    let mut grace_policy = GracePolicy::new();
     let mut away_streak_seconds: u64 = 0;
     let mut was_locked = is_screen_locked();
 
     loop {
-        config = load_config(&paths.config_path)?;
+        // Tolerant reload: a transient or malformed mid-run config write must
+        // not crash the daemon, so keep the last good config on parse failure.
+        if let Some(reloaded) = reload_config(&paths.config_path) {
+            config = reloaded;
+        }
         let now_date = Local::now().date_naive();
         if state.date != now_date {
             state = State::fresh(&config, now_date);
             cue_state.reset();
-            grace_deadline = None;
+            grace_policy.reset();
             away_streak_seconds = 0;
         }
         apply_budget_change(&mut state, &config);
@@ -243,9 +368,9 @@ fn main() -> Result<()> {
         last_tick = now;
 
         if state.expired {
-            handle_expired(&config, &mut state, locked, was_locked, &mut grace_deadline);
+            handle_expired(&config, &mut state, locked, was_locked, &mut grace_policy);
         } else if state.on_break {
-            handle_break(&config, &mut state, locked, was_locked, &mut grace_deadline, elapsed);
+            handle_break(&config, &mut state, locked, was_locked, &mut grace_policy, elapsed);
             away_streak_seconds = 0;
         } else if locked {
             state.message = "paused while locked".to_string();
@@ -275,13 +400,16 @@ fn main() -> Result<()> {
 
             if state.remaining_seconds == 0 {
                 state.expired = true;
+                state.grace_level = 0;
                 state.message = "time expired".to_string();
+                grace_policy.reset();
                 lock_screen();
             } else if state.stint_enabled && state.stint_remaining_seconds == 0 {
                 state.on_break = true;
                 state.break_remaining_seconds = config.min_break_seconds();
+                state.grace_level = 0;
                 state.message = "maximum stint reached: break time".to_string();
-                grace_deadline = None;
+                grace_policy.reset();
                 lock_screen();
             }
         }
@@ -325,29 +453,87 @@ fn handle_expired(
     state: &mut State,
     locked: bool,
     was_locked: bool,
-    grace_deadline: &mut Option<Instant>,
+    policy: &mut GracePolicy,
 ) {
+    let should_lock = step_grace(config, state, locked, was_locked, policy);
+
     if locked {
-        state.grace_remaining_seconds = 0;
         state.message = "locked until next reset".to_string();
-        *grace_deadline = None;
-        return;
+    } else {
+        let remaining = state.grace_remaining_seconds;
+        state.message = format!("expired: relocking in {remaining}s");
     }
 
-    if was_locked || grace_deadline.is_none() {
-        *grace_deadline = Some(Instant::now() + Duration::from_secs(config.lock.grace_seconds));
-    }
-
-    let deadline = grace_deadline.expect("grace deadline is set");
-    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
-    state.grace_remaining_seconds = remaining;
-    state.message = format!("expired: relocking in {remaining}s");
-
-    if remaining == 0 {
+    if should_lock {
         state.message = "time expired".to_string();
         lock_screen();
-        *grace_deadline = None;
     }
+}
+
+/// Drives the relock grace countdown and the declining-grace escalate/recover
+/// logic shared by the expiry and stint-break enforcement states. Returns true
+/// when the screen should be (re)locked this tick.
+fn step_grace(
+    config: &Config,
+    state: &mut State,
+    locked: bool,
+    was_locked: bool,
+    policy: &mut GracePolicy,
+) -> bool {
+    let decline = config.lock.decline_enabled;
+
+    if locked {
+        // Relock transition: the screen just became locked again.
+        if !was_locked {
+            if decline && policy.pending_escalate {
+                state.grace_level = state.grace_level.saturating_add(1);
+            }
+            policy.pending_escalate = false;
+            policy.recovered_this_lock = false;
+            policy.locked_since = Some(Instant::now());
+            policy.deadline = None;
+        }
+
+        // Recover one bracket after staying locked long enough, but only once
+        // per continuous locked stretch.
+        if decline && !policy.recovered_this_lock && state.grace_level > 0 {
+            if let Some(since) = policy.locked_since {
+                let away = Instant::now().saturating_duration_since(since);
+                if away >= Duration::from_secs(config.lock.recovery_seconds) {
+                    state.grace_level -= 1;
+                    policy.recovered_this_lock = true;
+                }
+            }
+        }
+
+        state.grace_remaining_seconds = 0;
+        return false;
+    }
+
+    let grace = config.grace_for_level(state.grace_level);
+
+    // Just unlocked (or first evaluation): grant grace and decide whether this
+    // was a quick "fighting" unlock that should escalate the next bracket.
+    if was_locked || policy.deadline.is_none() {
+        if decline {
+            if let Some(since) = policy.locked_since {
+                let locked_for = Instant::now().saturating_duration_since(since);
+                policy.pending_escalate = locked_for <= grace;
+            }
+        }
+        policy.deadline = Some(Instant::now() + grace);
+    }
+
+    let deadline = policy.deadline.expect("grace deadline is set");
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    state.grace_remaining_seconds = remaining.as_secs_f64().ceil() as u64;
+
+    if remaining.is_zero() {
+        policy.deadline = None;
+        return true;
+    }
+
+    false
 }
 
 fn apply_stint_change(state: &mut State, config: &Config) {
@@ -383,19 +569,23 @@ fn handle_break(
     state: &mut State,
     locked: bool,
     was_locked: bool,
-    grace_deadline: &mut Option<Instant>,
+    policy: &mut GracePolicy,
     elapsed: Duration,
 ) {
+    // Keep the grace/decline bookkeeping in sync in both lock states; the break
+    // countdown itself only advances while the screen stays locked.
+    let should_lock = step_grace(config, state, locked, was_locked, policy);
+
     if locked {
         // Count real wall-clock time away, including suspend, toward the break.
         let decrement = elapsed.as_secs().max(1);
         state.break_remaining_seconds = state.break_remaining_seconds.saturating_sub(decrement);
-        state.grace_remaining_seconds = 0;
-        *grace_deadline = None;
 
         if state.break_remaining_seconds == 0 {
             state.on_break = false;
             state.stint_remaining_seconds = config.max_stint_seconds();
+            state.grace_level = 0;
+            policy.reset();
             state.message = "break complete: stint reset".to_string();
         } else {
             state.message = format!(
@@ -406,20 +596,12 @@ fn handle_break(
         return;
     }
 
-    // The user unlocked during a forced break: re-lock after the grace period.
-    if was_locked || grace_deadline.is_none() {
-        *grace_deadline = Some(Instant::now() + Duration::from_secs(config.lock.grace_seconds));
-    }
-
-    let deadline = grace_deadline.expect("grace deadline is set");
-    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
-    state.grace_remaining_seconds = remaining;
+    let remaining = state.grace_remaining_seconds;
     state.message = format!("break: relocking in {remaining}s");
 
-    if remaining == 0 {
+    if should_lock {
         state.message = "break: take a break".to_string();
         lock_screen();
-        *grace_deadline = None;
     }
 }
 
@@ -618,15 +800,63 @@ fn is_screen_locked() -> bool {
     false
 }
 
-fn load_config(path: &Path) -> Result<Config> {
+/// Startup config load that tolerates older/newer/broken formats and writes the
+/// normalized config back so new sections appear on disk after an upgrade.
+fn load_and_migrate_config(path: &Path) -> Config {
     if !path.exists() {
         let config = Config::default();
-        write_config(path, &config)?;
-        return Ok(config);
+        if let Err(e) = write_config(path, &config) {
+            eprintln!("lct: failed to write initial config: {e}");
+        }
+        return config;
     }
 
-    let content = fs::read_to_string(path).context("failed to read config")?;
-    toml::from_str(&content).context("failed to parse config")
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) => {
+            eprintln!("lct: failed to read config ({e}); using defaults");
+            return Config::default();
+        }
+    };
+
+    let mut config = match toml::from_str::<Config>(&content) {
+        Ok(config) => config,
+        Err(e) => {
+            // Field-level defaults already cover missing keys, so reaching here
+            // means the file is genuinely incompatible. Preserve it and reset.
+            let backup = path.with_extension("toml.bak");
+            eprintln!(
+                "lct: config is incompatible ({e}); backing up to {} and resetting to defaults",
+                backup.display()
+            );
+            let _ = fs::rename(path, &backup);
+            let config = Config::default();
+            let _ = write_config(path, &config);
+            return config;
+        }
+    };
+
+    // Stamp the current schema version and persist any newly added defaults so
+    // the on-disk file stays current. Only rewrite when something changed to
+    // avoid needless churn.
+    config.version = CONFIG_VERSION;
+    match toml::to_string_pretty(&config) {
+        Ok(normalized) if normalized != content => {
+            if let Err(e) = write_config(path, &config) {
+                eprintln!("lct: failed to migrate config on disk: {e}");
+            }
+        }
+        _ => {}
+    }
+
+    config
+}
+
+/// In-loop reload used to pick up live edits. Returns None (keep the last good
+/// config) on any read/parse error so a transient bad write can't crash us.
+fn reload_config(path: &Path) -> Option<Config> {
+    let content = fs::read_to_string(path).ok()?;
+    toml::from_str::<Config>(&content).ok()
 }
 
 fn write_config(path: &Path, config: &Config) -> Result<()> {
@@ -793,9 +1023,9 @@ mod tests {
         state.on_break = true;
         state.break_remaining_seconds = 2;
         state.stint_remaining_seconds = 0;
-        let mut grace_deadline = None;
+        let mut policy = GracePolicy::new();
 
-        handle_break(&config, &mut state, true, true, &mut grace_deadline, Duration::from_secs(5));
+        handle_break(&config, &mut state, true, true, &mut policy, Duration::from_secs(5));
 
         assert!(!state.on_break);
         assert_eq!(state.break_remaining_seconds, 0);
@@ -811,5 +1041,64 @@ mod tests {
         assert!(state.stint_enabled);
         assert_eq!(state.stint_remaining_seconds, 120 * 60);
         assert_eq!(state.stint_budget_seconds, 120 * 60);
+    }
+
+    #[test]
+    fn flat_grace_when_decline_disabled() {
+        let config = Config::default();
+        assert!(!config.lock.decline_enabled);
+        assert_eq!(config.grace_for_level(0), Duration::from_secs(5));
+        // Level is ignored entirely while declining grace is off.
+        assert_eq!(config.grace_for_level(3), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn declining_grace_halves_each_level_and_floors() {
+        let mut config = Config::default();
+        config.lock.decline_enabled = true;
+        config.lock.grace_seconds = 30;
+        config.lock.min_grace_seconds = 2;
+
+        assert_eq!(config.grace_for_level(0), Duration::from_secs(30));
+        assert_eq!(config.grace_for_level(1), Duration::from_secs(15));
+        assert_eq!(config.grace_for_level(2), Duration::from_secs_f64(7.5));
+        assert_eq!(config.grace_for_level(3), Duration::from_secs_f64(3.75));
+        // Never drops below the configured floor, no matter how deep the level.
+        assert_eq!(config.grace_for_level(20), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn old_config_without_new_sections_loads() {
+        // A config written by an early version: no version, no lock floor /
+        // recovery keys, no stint section at all.
+        let old = "[time]\ndaily_hours = 3\ndaily_minutes = 30\n\n[lock]\ngrace_seconds = 30\n";
+        let config: Config = toml::from_str(old).expect("old config must still parse");
+
+        assert_eq!(config.time.daily_hours, 3);
+        assert_eq!(config.lock.grace_seconds, 30);
+        // New keys fall back to their defaults rather than failing to parse.
+        assert!(!config.lock.decline_enabled);
+        assert_eq!(config.lock.min_grace_seconds, DEFAULT_MIN_GRACE_SECONDS);
+        assert_eq!(config.lock.recovery_seconds, DEFAULT_RECOVERY_SECONDS);
+        assert!(!config.stint.enabled);
+        assert_eq!(config.stint.max_stint_minutes, DEFAULT_MAX_STINT_MINUTES);
+        assert_eq!(config.version, CONFIG_VERSION);
+    }
+
+    #[test]
+    fn config_with_unknown_future_keys_is_ignored() {
+        // A config from a newer version with keys this binary doesn't know.
+        let future = "version = 99\n[lock]\ngrace_seconds = 10\nsome_future_key = 7\n";
+        let config: Config = toml::from_str(future).expect("unknown keys must be ignored");
+        assert_eq!(config.lock.grace_seconds, 10);
+    }
+
+    #[test]
+    fn old_state_without_grace_level_loads() {
+        let old = r#"{"date":"2026-05-30","remaining_seconds":100,"expired":false,"locked":false,"grace_remaining_seconds":0,"message":"running"}"#;
+        let state: State = serde_json::from_str(old).expect("old state must still parse");
+        assert_eq!(state.remaining_seconds, 100);
+        assert_eq!(state.grace_level, 0);
+        assert!(!state.on_break);
     }
 }

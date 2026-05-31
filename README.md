@@ -46,6 +46,8 @@ cargo run -p limit-computer-time-tui
 The TUI writes `~/.config/lct/config.toml`.
 
 ```toml
+version = 1
+
 [time]
 daily_hours = 5
 daily_minutes = 0
@@ -62,12 +64,21 @@ enabled = true
 
 [lock]
 grace_seconds = 5
+decline_enabled = false
+min_grace_seconds = 2
+recovery_seconds = 60
 
 [stint]
 enabled = false
 max_stint_minutes = 120
 min_break_minutes = 60
 ```
+
+Config and state files are version-tolerant: a file written by an older release loads cleanly (missing keys fall back to defaults), unknown keys from a newer release are ignored, and the daemon backs up and resets a genuinely incompatible config rather than crashing. On startup the daemon stamps the current `version` and rewrites the file so newly added sections appear after an upgrade.
+
+### Declining grace
+
+Declining grace (`lock.decline_enabled`, off by default) makes the relock grace shrink when it is repeatedly fought and recover when it is respected. Starting from `grace_seconds` (the maximum), each time the screen relocks and you unlock again *within* the current grace window, the next grace is halved — `30 → 15 → 7.5 …` — down to a floor of `min_grace_seconds`. If instead you leave the screen locked for `recovery_seconds`, the grace steps back up one bracket (`7.5 → 15`), one bracket per continuous absence. The level resets at midnight and whenever a fresh enforcement period (daily expiry or a stint break) begins.
 
 ### Maximum stint mode
 
@@ -117,6 +128,7 @@ systemctl --user enable --now lct.service
 - The TUI has separate `Test time alert now` and `Test alarm now` actions so speech and alarm playback can be checked independently.
 - Locks the desktop at zero using KDE ScreenSaver D-Bus, with `loginctl lock-session` as fallback.
 - After expiration, every unlock starts `lock.grace_seconds`; when it reaches zero, LCT locks again.
+- With `lock.decline_enabled`, the grace halves toward `lock.min_grace_seconds` each time it is unlocked quickly, and recovers one bracket per `lock.recovery_seconds` of continuous locked time.
 - When maximum stint mode is enabled, locks the desktop after `stint.max_stint_minutes` of continuous use and enforces a break of at least `stint.min_break_minutes` (relocking on early unlock) before the stint resets.
 
 ## Locking
