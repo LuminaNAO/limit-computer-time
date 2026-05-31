@@ -250,12 +250,12 @@ fn print_current_settings(cfg: &Config) {
             if state.stint_enabled {
                 if state.on_break {
                     println!(
-                        "  Break remaining: {}",
+                        "  Time until break finishes: {}",
                         format_time(state.break_remaining_seconds)
                     );
                 } else {
                     println!(
-                        "  Stint remaining: {}",
+                        "  Time until next break: {}",
                         format_time(state.stint_remaining_seconds)
                     );
                 }
