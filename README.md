@@ -1,5 +1,7 @@
 # Limit Computer Time (LCT)
 
+> **⚠️ This GitHub repository is a read-only mirror.** The primary repository is on [Codeberg](https://codeberg.org/LuminaNAO/limit-computer-time). Please raise issues and submit pull requests there — submissions to this GitHub mirror will be ignored.
+
 A daily-use timer for KDE Plasma on Wayland. LCT tracks a per-user daily desktop time budget, shows a small always-on-top countdown overlay, pauses while the screen is locked or the machine is suspended, and locks the desktop when time runs out.
 
 When the expired timer locks the screen, unlocking gives the user a configurable grace period, 5 seconds by default, before LCT locks the screen again. The budget resets at local midnight.
