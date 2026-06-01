@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 const APP_DIR: &str = "lct";
 const CONFIG_FILE: &str = "config.toml";
 const STATE_FILE: &str = "state.json";
+const BREAK_REQUEST_FILE: &str = "break-request.json";
 const DEFAULT_DAILY_HOURS: u64 = 5;
 const DEFAULT_GRACE_SECONDS: u64 = 5;
 const DEFAULT_MIN_GRACE_SECONDS: u64 = 2;
@@ -221,6 +222,11 @@ struct State {
     message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BreakRequest {
+    break_seconds: u64,
+}
+
 impl State {
     fn fresh(config: &Config, date: NaiveDate) -> Self {
         let max_stint = config.max_stint_seconds();
@@ -240,6 +246,18 @@ impl State {
             message: "running".to_string(),
         }
     }
+}
+
+fn begin_manual_break(state: &mut State, break_seconds: u64, policy: &mut GracePolicy) {
+    state.on_break = true;
+    state.break_remaining_seconds = break_seconds.clamp(60, MAX_DAILY_MINUTES * 60);
+    state.grace_level = 0;
+    state.grace_remaining_seconds = 0;
+    state.message = format!(
+        "manual break started: {}",
+        format_hms(state.break_remaining_seconds)
+    );
+    policy.reset();
 }
 
 impl Config {
@@ -362,15 +380,33 @@ fn main() -> Result<()> {
         apply_budget_change(&mut state, &config);
         apply_stint_change(&mut state, &config);
 
-        let locked = is_screen_locked();
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(last_tick);
         last_tick = now;
 
+        if let Some(request) = consume_break_request(&paths.break_request_path) {
+            if !state.expired {
+                begin_manual_break(&mut state, request.break_seconds, &mut grace_policy);
+                away_streak_seconds = 0;
+                lock_screen();
+            } else {
+                eprintln!("lct: ignored break request because the daily timer is already expired");
+            }
+        }
+
+        let locked = is_screen_locked();
+
         if state.expired {
             handle_expired(&config, &mut state, locked, was_locked, &mut grace_policy);
         } else if state.on_break {
-            handle_break(&config, &mut state, locked, was_locked, &mut grace_policy, elapsed);
+            handle_break(
+                &config,
+                &mut state,
+                locked,
+                was_locked,
+                &mut grace_policy,
+                elapsed,
+            );
             away_streak_seconds = 0;
         } else if locked {
             state.message = "paused while locked".to_string();
@@ -880,10 +916,31 @@ fn write_state(path: &Path, state: &State) -> Result<()> {
     fs::rename(tmp, path).context("failed to replace state")
 }
 
+fn consume_break_request(path: &Path) -> Option<BreakRequest> {
+    let contents = fs::read_to_string(path).ok()?;
+    let request = match serde_json::from_str::<BreakRequest>(&contents) {
+        Ok(request) => request,
+        Err(e) => {
+            eprintln!("lct: failed to parse break request: {e}");
+            let _ = fs::remove_file(path);
+            return None;
+        }
+    };
+    if request.break_seconds == 0 {
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    if let Err(e) = fs::remove_file(path) {
+        eprintln!("lct: failed to remove consumed break request: {e}");
+    }
+    Some(request)
+}
+
 struct Paths {
     config_dir: PathBuf,
     config_path: PathBuf,
     state_path: PathBuf,
+    break_request_path: PathBuf,
 }
 
 impl Paths {
@@ -893,6 +950,7 @@ impl Paths {
         Ok(Self {
             config_path: config_dir.join(CONFIG_FILE),
             state_path: config_dir.join(STATE_FILE),
+            break_request_path: config_dir.join(BREAK_REQUEST_FILE),
             config_dir,
         })
     }
@@ -1025,11 +1083,33 @@ mod tests {
         state.stint_remaining_seconds = 0;
         let mut policy = GracePolicy::new();
 
-        handle_break(&config, &mut state, true, true, &mut policy, Duration::from_secs(5));
+        handle_break(
+            &config,
+            &mut state,
+            true,
+            true,
+            &mut policy,
+            Duration::from_secs(5),
+        );
 
         assert!(!state.on_break);
         assert_eq!(state.break_remaining_seconds, 0);
         assert_eq!(state.stint_remaining_seconds, 120 * 60);
+    }
+
+    #[test]
+    fn manual_break_starts_even_when_stint_mode_is_disabled() {
+        let config = Config::default();
+        let date = NaiveDate::from_ymd_opt(2026, 5, 30).unwrap();
+        let mut state = State::fresh(&config, date);
+        let mut policy = GracePolicy::new();
+
+        begin_manual_break(&mut state, 15 * 60, &mut policy);
+
+        assert!(state.on_break);
+        assert!(!state.stint_enabled);
+        assert_eq!(state.break_remaining_seconds, 15 * 60);
+        assert_eq!(state.grace_level, 0);
     }
 
     #[test]

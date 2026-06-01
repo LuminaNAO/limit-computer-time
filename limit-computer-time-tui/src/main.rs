@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
-use dialoguer::{Confirm, Input, Select};
+use dialoguer::{Confirm, FuzzySelect, Input, Select};
 use serde::{Deserialize, Serialize};
 
 const CONFIG_DIR: &str = "lct";
 const CONFIG_FILE: &str = "config.toml";
+const BREAK_REQUEST_FILE: &str = "break-request.json";
 const SERVICE_NAME: &str = "lct.service";
 const OVERLAY_DESKTOP_FILE: &str = "lct-overlay.desktop";
 const OVERLAY_PID_FILE: &str = "overlay.pid";
@@ -206,6 +207,11 @@ struct TimerState {
     break_remaining_seconds: u64,
 }
 
+#[derive(Debug, Serialize)]
+struct BreakRequest {
+    break_seconds: u64,
+}
+
 fn read_state() -> Option<TimerState> {
     let contents = fs::read_to_string(state_path()).ok()?;
     serde_json::from_str(&contents).ok()
@@ -249,11 +255,13 @@ fn main() -> Result<()> {
 
     check_dependencies();
 
+    let mut menu_position = 0usize;
     loop {
         let mut cfg = load_config();
         print_current_settings(&cfg);
 
         let options = vec![
+            "Have a break now",
             "Set daily time budget",
             "Set overlay position",
             "Enable/disable overlay",
@@ -274,31 +282,35 @@ fn main() -> Result<()> {
             "Exit",
         ];
 
-        let selection = Select::new()
+        let selection = FuzzySelect::new()
             .with_prompt("Choose an option")
             .items(&options)
-            .default(0)
+            .default(menu_position.min(options.len().saturating_sub(1)))
+            .max_length(12)
+            .vim_mode(true)
             .interact()?;
+        menu_position = selection;
 
         match selection {
-            0 => set_daily_budget(&mut cfg)?,
-            1 => set_overlay_position(&mut cfg)?,
-            2 => toggle_overlay(&mut cfg)?,
-            3 => toggle_audio(&mut cfg)?,
-            4 => test_time_alert()?,
-            5 => test_alarm()?,
-            6 => test_lock()?,
-            7 => install_lock_screen_timer()?,
-            8 => remove_lock_screen_timer()?,
-            9 => set_grace_period(&mut cfg)?,
-            10 => toggle_declining_grace(&mut cfg)?,
-            11 => set_declining_grace_limits(&mut cfg)?,
-            12 => toggle_stint(&mut cfg)?,
-            13 => set_stint_limits(&mut cfg)?,
-            14 => toggle_autostart()?,
-            15 => start_service()?,
-            16 => stop_service()?,
-            17 => {
+            0 => have_break_now()?,
+            1 => set_daily_budget(&mut cfg)?,
+            2 => set_overlay_position(&mut cfg)?,
+            3 => toggle_overlay(&mut cfg)?,
+            4 => toggle_audio(&mut cfg)?,
+            5 => test_time_alert()?,
+            6 => test_alarm()?,
+            7 => test_lock()?,
+            8 => install_lock_screen_timer()?,
+            9 => remove_lock_screen_timer()?,
+            10 => set_grace_period(&mut cfg)?,
+            11 => toggle_declining_grace(&mut cfg)?,
+            12 => set_declining_grace_limits(&mut cfg)?,
+            13 => toggle_stint(&mut cfg)?,
+            14 => set_stint_limits(&mut cfg)?,
+            15 => toggle_autostart()?,
+            16 => start_service()?,
+            17 => stop_service()?,
+            18 => {
                 println!("Goodbye!");
                 break;
             }
@@ -321,7 +333,10 @@ fn print_current_settings(cfg: &Config) {
         Some(state) => {
             let status = if state.expired {
                 if state.grace_remaining_seconds > 0 {
-                    format!(" (expired, relock in {})", format_time(state.grace_remaining_seconds))
+                    format!(
+                        " (expired, relock in {})",
+                        format_time(state.grace_remaining_seconds)
+                    )
                 } else {
                     " (expired)".to_string()
                 }
@@ -337,18 +352,16 @@ fn print_current_settings(cfg: &Config) {
                 format_time(state.remaining_seconds),
                 status
             );
-            if state.stint_enabled {
-                if state.on_break {
-                    println!(
-                        "  Time until break finishes: {}",
-                        format_time(state.break_remaining_seconds)
-                    );
-                } else {
-                    println!(
-                        "  Time until next break: {}",
-                        format_time(state.stint_remaining_seconds)
-                    );
-                }
+            if state.on_break {
+                println!(
+                    "  Time until break finishes: {}",
+                    format_time(state.break_remaining_seconds)
+                );
+            } else if state.stint_enabled {
+                println!(
+                    "  Time until next break: {}",
+                    format_time(state.stint_remaining_seconds)
+                );
             }
         }
         None => println!("  Remaining today: unknown (daemon not running?)"),
@@ -403,6 +416,32 @@ fn installed_label(installed: bool) -> &'static str {
     } else {
         "not installed"
     }
+}
+
+fn have_break_now() -> Result<()> {
+    let minutes: u64 = Input::new()
+        .with_prompt("Break duration (minutes)")
+        .default(15)
+        .validate_with(|value: &u64| -> Result<(), &str> {
+            if (1..=MAX_DAILY_MINUTES).contains(value) {
+                Ok(())
+            } else {
+                Err("break must be between 1 minute and 24 hours")
+            }
+        })
+        .interact_text()?;
+
+    write_break_request(minutes.saturating_mul(60))?;
+    println!(
+        "Requested a {} break. The daemon will lock the screen when it consumes the request.",
+        format_minutes(minutes)
+    );
+    if read_state().is_none() {
+        println!(
+            "Note: daemon state is unavailable; start the service if the break does not begin."
+        );
+    }
+    Ok(())
 }
 
 fn set_daily_budget(cfg: &mut Config) -> Result<()> {
@@ -981,6 +1020,21 @@ fn overlay_desktop_path() -> PathBuf {
 
 fn state_path() -> PathBuf {
     config_dir().join("state.json")
+}
+
+fn break_request_path() -> PathBuf {
+    config_dir().join(BREAK_REQUEST_FILE)
+}
+
+fn write_break_request(break_seconds: u64) -> Result<()> {
+    fs::create_dir_all(config_dir()).context("Failed to create config directory")?;
+    let request = BreakRequest { break_seconds };
+    let content =
+        serde_json::to_string_pretty(&request).context("Failed to serialize break request")?;
+    let path = break_request_path();
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, content).context("Failed to write break request")?;
+    fs::rename(tmp, path).context("Failed to replace break request")
 }
 
 fn overlay_pid_path() -> PathBuf {

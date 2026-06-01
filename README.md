@@ -86,6 +86,8 @@ Maximum stint mode is an optional limit on *continuous* desktop time, independen
 
 Runtime state is persisted in `~/.config/lct/state.json`. The daemon rewrites this state once per second so the overlay can render without owning policy.
 
+The TUI's `Have a break now` action writes `~/.config/lct/break-request.json`. The daemon consumes and removes that request, locks the screen, and enforces the requested break duration using the same relock grace policy as automatic stint breaks.
+
 ## Service
 
 The TUI installs `~/.config/systemd/user/lct.service` for the daemon:
@@ -130,6 +132,7 @@ systemctl --user enable --now lct.service
 - After expiration, every unlock starts `lock.grace_seconds`; when it reaches zero, LCT locks again.
 - With `lock.decline_enabled`, the grace halves toward `lock.min_grace_seconds` each time it is unlocked quickly, and recovers one bracket per `lock.recovery_seconds` of continuous locked time.
 - When maximum stint mode is enabled, locks the desktop after `stint.max_stint_minutes` of continuous use and enforces a break of at least `stint.min_break_minutes` (relocking on early unlock) before the stint resets.
+- The TUI can start an immediate manual break for a chosen number of minutes, even when maximum stint mode is disabled.
 
 ## Locking
 
