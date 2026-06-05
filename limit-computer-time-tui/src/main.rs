@@ -286,7 +286,6 @@ fn main() -> Result<()> {
             .with_prompt("Choose an option")
             .items(&options)
             .default(menu_position.min(options.len().saturating_sub(1)))
-            .max_length(12)
             .vim_mode(true)
             .interact()?;
         menu_position = selection;
