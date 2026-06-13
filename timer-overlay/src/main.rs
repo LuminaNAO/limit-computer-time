@@ -85,8 +85,14 @@ fn main() {
         run_standalone_timer(&label, args.mode, args.duration);
     }
 
+    // Make the overlay click-through: pointer events pass through to whatever
+    // is underneath (e.g. a button sitting beneath the timer). Applied on
+    // realize, and again after show_all in case the window is already realized.
+    window.connect_realize(set_empty_input_region);
+
     window.add(&label);
     window.show_all();
+    set_empty_input_region(&window);
     eprintln!("timer-overlay running at {}", args.position);
 
     window.connect_delete_event(|_, _: &gdk::Event| {
@@ -95,6 +101,16 @@ fn main() {
     });
 
     gtk::main();
+}
+
+fn set_empty_input_region(window: &Window) {
+    // An empty input region tells the compositor the surface accepts no pointer
+    // input, so clicks fall through to the window/button beneath it. On Wayland,
+    // GDK maps this to wl_surface.set_input_region with an empty region.
+    if let Some(gdk_window) = window.window() {
+        let empty = gtk::cairo::Region::create();
+        gdk_window.input_shape_combine_region(&empty, 0, 0);
+    }
 }
 
 fn set_position(window: &Window, position: &str) {
