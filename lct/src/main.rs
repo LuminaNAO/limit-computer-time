@@ -248,6 +248,21 @@ impl State {
     }
 }
 
+fn try_begin_manual_break(state: &mut State, break_seconds: u64, policy: &mut GracePolicy) -> bool {
+    if state.expired {
+        eprintln!("lct: ignored break request because the daily timer is already expired");
+        return false;
+    }
+    // A request while a break is running would overwrite the countdown, letting a
+    // short manual break replace a mandatory stint break and re-arm a full stint.
+    if state.on_break {
+        eprintln!("lct: ignored break request because a break is already in progress");
+        return false;
+    }
+    begin_manual_break(state, break_seconds, policy);
+    true
+}
+
 fn begin_manual_break(state: &mut State, break_seconds: u64, policy: &mut GracePolicy) {
     state.on_break = true;
     state.break_remaining_seconds = break_seconds.clamp(60, MAX_DAILY_MINUTES * 60);
@@ -385,12 +400,9 @@ fn main() -> Result<()> {
         last_tick = now;
 
         if let Some(request) = consume_break_request(&paths.break_request_path) {
-            if !state.expired {
-                begin_manual_break(&mut state, request.break_seconds, &mut grace_policy);
+            if try_begin_manual_break(&mut state, request.break_seconds, &mut grace_policy) {
                 away_streak_seconds = 0;
                 lock_screen();
-            } else {
-                eprintln!("lct: ignored break request because the daily timer is already expired");
             }
         }
 
@@ -1110,6 +1122,36 @@ mod tests {
         assert!(!state.stint_enabled);
         assert_eq!(state.break_remaining_seconds, 15 * 60);
         assert_eq!(state.grace_level, 0);
+    }
+
+    #[test]
+    fn break_request_cannot_shorten_a_running_break() {
+        let config = stint_config(120, 15);
+        let date = NaiveDate::from_ymd_opt(2026, 5, 30).unwrap();
+        let mut state = State::fresh(&config, date);
+        let mut policy = GracePolicy::new();
+        state.on_break = true;
+        state.break_remaining_seconds = 15 * 60;
+
+        let started = try_begin_manual_break(&mut state, 60, &mut policy);
+
+        assert!(!started);
+        assert!(state.on_break);
+        assert_eq!(state.break_remaining_seconds, 15 * 60);
+    }
+
+    #[test]
+    fn break_request_is_ignored_after_expiry() {
+        let config = Config::default();
+        let date = NaiveDate::from_ymd_opt(2026, 5, 30).unwrap();
+        let mut state = State::fresh(&config, date);
+        let mut policy = GracePolicy::new();
+        state.expired = true;
+
+        let started = try_begin_manual_break(&mut state, 15 * 60, &mut policy);
+
+        assert!(!started);
+        assert!(!state.on_break);
     }
 
     #[test]
