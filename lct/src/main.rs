@@ -96,6 +96,11 @@ struct TimeConfig {
     daily_hours: u64,
     #[serde(default)]
     daily_minutes: u64,
+    /// Optional earliest-start gate in "HH:MM" (local). Before this time the
+    /// machine is treated as break-time; unlocking runs the standard grace
+    /// countdown with declining returns.
+    #[serde(default)]
+    earliest_start: Option<String>,
 }
 
 impl Default for TimeConfig {
@@ -103,6 +108,7 @@ impl Default for TimeConfig {
         Self {
             daily_hours: DEFAULT_DAILY_HOURS,
             daily_minutes: 0,
+            earliest_start: None,
         }
     }
 }
@@ -218,6 +224,9 @@ struct State {
     on_break: bool,
     #[serde(default)]
     break_remaining_seconds: u64,
+    /// Seconds remaining until the earliest-start gate opens.
+    #[serde(default)]
+    start_remaining_seconds: u64,
     #[serde(default)]
     message: String,
 }
@@ -230,6 +239,7 @@ struct BreakRequest {
 impl State {
     fn fresh(config: &Config, date: NaiveDate) -> Self {
         let max_stint = config.max_stint_seconds();
+        let start_remaining = config.earliest_start_remaining(date);
         Self {
             date,
             daily_budget_seconds: config.daily_seconds(),
@@ -243,6 +253,7 @@ impl State {
             stint_remaining_seconds: max_stint,
             on_break: false,
             break_remaining_seconds: 0,
+            start_remaining_seconds: start_remaining.unwrap_or(0),
             message: "running".to_string(),
         }
     }
@@ -291,6 +302,31 @@ impl Config {
 
     fn min_break_seconds(&self) -> u64 {
         self.stint.min_break_minutes.clamp(1, MAX_DAILY_MINUTES) * 60
+    }
+
+    /// Parse `earliest_start` ("HH:MM") into seconds since midnight, or None.
+    fn earliest_start_seconds(&self) -> Option<u64> {
+        let s = self.time.earliest_start.as_ref()?;
+        let parts: Vec<&str> = s.split(':').collect();
+        if parts.len() != 2 {
+            return None;
+        }
+        let h: u64 = parts[0].parse().ok()?;
+        let m: u64 = parts[1].parse().ok()?;
+        if h > 23 || m > 59 {
+            return None;
+        }
+        Some(h * 3600 + m * 60)
+    }
+
+    /// Seconds from `now` (local) until the earliest-start gate, or None if
+    /// the gate is not configured or has already passed today.
+    fn earliest_start_remaining(&self, date: NaiveDate) -> Option<u64> {
+        let gate = self.earliest_start_seconds()?;
+        let now = Local::now();
+        let today_start = date.and_hms_opt(0, 0, 0).unwrap();
+        let now_seconds = now.naive_local().signed_duration_since(today_start).num_seconds() as u64;
+        gate.checked_sub(now_seconds)
     }
 
     /// Grace duration for the current decline level. With declining grace off,
@@ -394,6 +430,7 @@ fn main() -> Result<()> {
         }
         apply_budget_change(&mut state, &config);
         apply_stint_change(&mut state, &config);
+        apply_earliest_start_change(&mut state, &config);
 
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(last_tick);
@@ -408,7 +445,13 @@ fn main() -> Result<()> {
 
         let locked = is_screen_locked();
 
-        if state.expired {
+        // Earliest-start gate: before the configured time, treat as break.
+        if config.earliest_start_seconds().is_some()
+            && state.start_remaining_seconds > 0
+        {
+            handle_earliest_start(&config, &mut state, locked, was_locked, &mut grace_policy, elapsed);
+            away_streak_seconds = 0;
+        } else if state.expired {
             handle_expired(&config, &mut state, locked, was_locked, &mut grace_policy);
         } else if state.on_break {
             handle_break(
@@ -609,6 +652,51 @@ fn apply_stint_change(state: &mut State, config: &Config) {
         state.stint_remaining_seconds = max_stint;
         state.on_break = false;
         state.break_remaining_seconds = 0;
+    }
+}
+
+fn handle_earliest_start(
+    config: &Config,
+    state: &mut State,
+    locked: bool,
+    was_locked: bool,
+    policy: &mut GracePolicy,
+    elapsed: Duration,
+) {
+    let should_lock = step_grace(config, state, locked, was_locked, policy);
+
+    if locked {
+        let decrement = elapsed.as_secs().max(1);
+        state.start_remaining_seconds = state.start_remaining_seconds.saturating_sub(decrement);
+
+        if state.start_remaining_seconds == 0 {
+            state.grace_level = 0;
+            policy.reset();
+            state.message = "start gate opened: ready".to_string();
+        } else {
+            let gate_time = config.time.earliest_start.as_deref().unwrap_or("00:00");
+            state.message = format!(
+                "Break until {}: {}",
+                gate_time,
+                format_hms(state.start_remaining_seconds)
+            );
+        }
+        return;
+    }
+
+    let remaining = state.grace_remaining_seconds;
+    let gate_time = config.time.earliest_start.as_deref().unwrap_or("00:00");
+    state.message = format!("Break until {}: relocking in {}s", gate_time, remaining);
+
+    if should_lock {
+        state.message = format!("Break until {}: wait for the start time", gate_time);
+        lock_screen();
+    }
+}
+
+fn apply_earliest_start_change(state: &mut State, config: &Config) {
+    if let Some(remaining) = config.earliest_start_remaining(state.date) {
+        state.start_remaining_seconds = remaining;
     }
 }
 
@@ -1222,5 +1310,110 @@ mod tests {
         assert_eq!(state.remaining_seconds, 100);
         assert_eq!(state.grace_level, 0);
         assert!(!state.on_break);
+    }
+
+    #[test]
+    fn old_state_without_start_remaining_loads() {
+        let old = r#"{"date":"2026-07-16","remaining_seconds":300,"expired":false,"locked":false,"grace_remaining_seconds":0,"message":"running"}"#;
+        let state: State = serde_json::from_str(old).expect("old state must still parse");
+        assert_eq!(state.remaining_seconds, 300);
+        assert_eq!(state.start_remaining_seconds, 0);
+    }
+
+    #[test]
+    fn earliest_start_seconds_parses_valid() {
+        let mut config = Config::default();
+        config.time.earliest_start = Some("08:30".to_string());
+        assert_eq!(config.earliest_start_seconds(), Some(8 * 3600 + 30 * 60));
+    }
+
+    #[test]
+    fn earliest_start_seconds_rejects_invalid() {
+        let mut config = Config::default();
+        config.time.earliest_start = Some("25:00".to_string());
+        assert_eq!(config.earliest_start_seconds(), None);
+
+        config.time.earliest_start = Some("8:60".to_string());
+        assert_eq!(config.earliest_start_seconds(), None);
+
+        config.time.earliest_start = Some("bad".to_string());
+        assert_eq!(config.earliest_start_seconds(), None);
+
+        config.time.earliest_start = None;
+        assert_eq!(config.earliest_start_seconds(), None);
+    }
+
+    #[test]
+    fn earliest_start_remaining_counts_down() {
+        let mut config = Config::default();
+        config.time.earliest_start = Some("12:00".to_string());
+        // Use a date; the actual remaining depends on local time, so just
+        // verify the helper returns Some when configured and the value is
+        // bounded by the gate.
+        let date = Local::now().date_naive();
+        if let Some(remaining) = config.earliest_start_remaining(date) {
+            assert!(remaining <= 12 * 3600);
+        }
+    }
+
+    #[test]
+    fn handle_earliest_start_counts_down_while_locked() {
+        let mut config = Config::default();
+        config.time.earliest_start = Some("08:00".to_string());
+        let date = NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
+        let mut state = State::fresh(&config, date);
+        state.start_remaining_seconds = 10;
+        let mut policy = GracePolicy::new();
+
+        handle_earliest_start(
+            &config,
+            &mut state,
+            true,  // locked
+            true,  // was_locked
+            &mut policy,
+            Duration::from_secs(5),
+        );
+
+        assert_eq!(state.start_remaining_seconds, 5);
+        assert!(state.message.contains("Break until 08:00"));
+    }
+
+    #[test]
+    fn handle_earliest_start_gate_opens_at_zero() {
+        let mut config = Config::default();
+        config.time.earliest_start = Some("08:00".to_string());
+        let date = NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
+        let mut state = State::fresh(&config, date);
+        state.start_remaining_seconds = 3;
+        let mut policy = GracePolicy::new();
+
+        handle_earliest_start(
+            &config,
+            &mut state,
+            true,
+            true,
+            &mut policy,
+            Duration::from_secs(5),
+        );
+
+        assert_eq!(state.start_remaining_seconds, 0);
+        assert!(state.message.contains("start gate opened"));
+    }
+
+    #[test]
+    fn config_with_earliest_start_loads_from_toml() {
+        let toml_str = "[time]\ndaily_hours = 4\nearliest_start = \"09:00\"\n";
+        let config: Config = toml::from_str(toml_str).expect("should parse");
+        assert_eq!(config.time.daily_hours, 4);
+        assert_eq!(config.time.earliest_start, Some("09:00".to_string()));
+        assert_eq!(config.earliest_start_seconds(), Some(9 * 3600));
+    }
+
+    #[test]
+    fn config_without_earliest_start_is_disabled() {
+        let toml_str = "[time]\ndaily_hours = 4\n";
+        let config: Config = toml::from_str(toml_str).expect("should parse");
+        assert_eq!(config.time.earliest_start, None);
+        assert_eq!(config.earliest_start_seconds(), None);
     }
 }

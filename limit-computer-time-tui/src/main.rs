@@ -91,6 +91,10 @@ struct TimeConfig {
     daily_hours: u64,
     #[serde(default)]
     daily_minutes: u64,
+    /// Optional earliest-start gate in "HH:MM" (local). Before this time the
+    /// machine is treated as break-time.
+    #[serde(default)]
+    earliest_start: Option<String>,
 }
 
 impl Default for TimeConfig {
@@ -98,6 +102,7 @@ impl Default for TimeConfig {
         Self {
             daily_hours: 5,
             daily_minutes: 0,
+            earliest_start: None,
         }
     }
 }
@@ -205,6 +210,9 @@ struct TimerState {
     on_break: bool,
     #[serde(default)]
     break_remaining_seconds: u64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    start_remaining_seconds: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -263,6 +271,7 @@ fn main() -> Result<()> {
         let options = vec![
             "Have a break now",
             "Set daily time budget",
+            "Set earliest start time",
             "Set overlay position",
             "Enable/disable overlay",
             "Enable/disable audio cues",
@@ -293,23 +302,24 @@ fn main() -> Result<()> {
         match selection {
             0 => have_break_now()?,
             1 => set_daily_budget(&mut cfg)?,
-            2 => set_overlay_position(&mut cfg)?,
-            3 => toggle_overlay(&mut cfg)?,
-            4 => toggle_audio(&mut cfg)?,
-            5 => test_time_alert()?,
-            6 => test_alarm()?,
-            7 => test_lock()?,
-            8 => install_lock_screen_timer()?,
-            9 => remove_lock_screen_timer()?,
-            10 => set_grace_period(&mut cfg)?,
-            11 => toggle_declining_grace(&mut cfg)?,
-            12 => set_declining_grace_limits(&mut cfg)?,
-            13 => toggle_stint(&mut cfg)?,
-            14 => set_stint_limits(&mut cfg)?,
-            15 => toggle_autostart()?,
-            16 => start_service()?,
-            17 => stop_service()?,
-            18 => {
+            2 => set_earliest_start(&mut cfg)?,
+            3 => set_overlay_position(&mut cfg)?,
+            4 => toggle_overlay(&mut cfg)?,
+            5 => toggle_audio(&mut cfg)?,
+            6 => test_time_alert()?,
+            7 => test_alarm()?,
+            8 => test_lock()?,
+            9 => install_lock_screen_timer()?,
+            10 => remove_lock_screen_timer()?,
+            11 => set_grace_period(&mut cfg)?,
+            12 => toggle_declining_grace(&mut cfg)?,
+            13 => set_declining_grace_limits(&mut cfg)?,
+            14 => toggle_stint(&mut cfg)?,
+            15 => set_stint_limits(&mut cfg)?,
+            16 => toggle_autostart()?,
+            17 => start_service()?,
+            18 => stop_service()?,
+            19 => {
                 println!("Goodbye!");
                 break;
             }
@@ -389,6 +399,11 @@ fn print_current_settings(cfg: &Config) {
         );
     } else {
         println!("  Maximum stint mode: disabled");
+    }
+    if let Some(ref start) = cfg.time.earliest_start {
+        println!("  Earliest start: {}", start);
+    } else {
+        println!("  Earliest start: disabled");
     }
     println!(
         "  Autostart service: {}",
@@ -480,6 +495,57 @@ fn set_daily_budget(cfg: &mut Config) -> Result<()> {
     cfg.time.daily_minutes = minutes;
     save_config(cfg)?;
     println!("Budget set to: {hours}h {minutes}m");
+    Ok(())
+}
+
+fn set_earliest_start(cfg: &mut Config) -> Result<()> {
+    println!("\nEarliest start gate: before this time the machine is on break.");
+    if let Some(ref start) = cfg.time.earliest_start {
+        println!("  Currently set to: {}", start);
+    } else {
+        println!("  Currently: disabled");
+    }
+
+    if Confirm::new()
+        .with_prompt("Enable earliest start gate?")
+        .default(cfg.time.earliest_start.is_some())
+        .interact()?
+    {
+        let time: String = Input::new()
+            .with_prompt("Earliest start time (HH:MM, e.g. 08:00)")
+            .default(
+                cfg.time
+                    .earliest_start
+                    .clone()
+                    .unwrap_or_else(|| "08:00".to_string()),
+            )
+            .validate_with(|value: &String| -> Result<(), &str> {
+                let parts: Vec<&str> = value.split(':').collect();
+                if parts.len() != 2 {
+                    return Err("format must be HH:MM");
+                }
+                let h: u64 = match parts[0].parse() {
+                    Ok(v) if v <= 23 => v,
+                    _ => return Err("hours must be 0-23"),
+                };
+                let m: u64 = match parts[1].parse() {
+                    Ok(v) if v <= 59 => v,
+                    _ => return Err("minutes must be 0-59"),
+                };
+                let _ = h;
+                let _ = m;
+                Ok(())
+            })
+            .interact_text()?;
+
+        cfg.time.earliest_start = Some(time);
+        save_config(cfg)?;
+        println!("Earliest start set.");
+    } else {
+        cfg.time.earliest_start = None;
+        save_config(cfg)?;
+        println!("Earliest start gate disabled.");
+    }
     Ok(())
 }
 

@@ -23,6 +23,8 @@ struct TimerState {
     on_break: bool,
     #[serde(default)]
     break_remaining_seconds: u64,
+    #[serde(default)]
+    start_remaining_seconds: u64,
     message: String,
 }
 
@@ -149,6 +151,22 @@ fn update_from_state_file(label: &Label, path: &PathBuf) {
 }
 
 fn markup_for_state(state: &TimerState) -> String {
+    // Earliest-start gate takes highest priority.
+    if state.start_remaining_seconds > 0 {
+        if state.grace_remaining_seconds > 0 {
+            return markup(
+                "#ffd60a",
+                &format!("Relock: {}", format_time(state.grace_remaining_seconds)),
+                &state.message,
+            );
+        }
+        return markup(
+            "#ffd60a",
+            &format!("Start: {}", format_time(state.start_remaining_seconds)),
+            &state.message,
+        );
+    }
+
     if state.expired && state.grace_remaining_seconds > 0 {
         return markup(
             "#ff453a",
