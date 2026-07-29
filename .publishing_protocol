@@ -1,0 +1,12 @@
+# .publishing_protocol — per-repo publishing config, read by nao-aur-publish
+# and by agents before any release work. Generic rules: PUBLISHING_PROTOCOL.md
+# in the nao-aur-publish repo.
+PUBLISH_BRANCH=master
+PKGBUILD_PATH=PKGBUILD
+AUR_PACKAGE=limit-computer-time
+# NOTES:
+# - AUR is published ONLY via: nao-aur-publish limit-computer-time vN
+#   Never push this repo's git history to AUR.
+# - Canonical PKGBUILD imported from AUR 2026-07-29; source repo is now the
+#   single source of truth for it.
+# - .SRCINFO is never committed here — generated at publish time.
