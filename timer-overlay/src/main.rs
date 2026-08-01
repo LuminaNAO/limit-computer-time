@@ -141,12 +141,30 @@ fn set_position(window: &Window, position: &str) {
 }
 
 fn update_from_state_file(label: &Label, path: &PathBuf) {
+    if state_file_is_stale(path) {
+        label.set_markup(&markup("#9ca3af", "LCT --:--:--", "daemon stopped"));
+        return;
+    }
+
     match fs::read_to_string(path)
         .ok()
         .and_then(|content| serde_json::from_str::<TimerState>(&content).ok())
     {
         Some(state) => label.set_markup(&markup_for_state(&state)),
         None => label.set_markup(&markup("#9ca3af", "LCT --:--:--", "waiting")),
+    }
+}
+
+/// The daemon rewrites the state file every second; an old mtime means it is
+/// not running and the countdown in the file is stale. A missing file falls
+/// through to the "waiting" rendering instead.
+fn state_file_is_stale(path: &PathBuf) -> bool {
+    match fs::metadata(path).and_then(|meta| meta.modified()) {
+        Ok(modified) => modified
+            .elapsed()
+            .map(|age| age.as_secs() > 10)
+            .unwrap_or(false),
+        Err(_) => false,
     }
 }
 

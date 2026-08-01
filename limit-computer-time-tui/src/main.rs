@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use dialoguer::{Confirm, FuzzySelect, Input, Select};
@@ -16,6 +18,9 @@ const PLASMA_DESKTOP_SHELL_PACKAGE: &str = "org.kde.plasma.desktop";
 const LEGACY_LCT_LOCKSCREEN_PACKAGE: &str = "org.lct.lockscreen.desktop";
 const QML_XHR_ENV_FILE: &str = "lct.conf";
 const MAX_DAILY_MINUTES: u64 = 24 * 60;
+/// The daemon rewrites state.json every second; a file older than this means
+/// the daemon is not running and the countdown shown in it is stale.
+const STATE_STALE_SECONDS: u64 = 10;
 /// Bump when the on-disk config layout changes in a way that needs migration.
 const CONFIG_VERSION: u32 = 1;
 
@@ -225,6 +230,16 @@ fn read_state() -> Option<TimerState> {
     serde_json::from_str(&contents).ok()
 }
 
+fn state_is_stale() -> bool {
+    match fs::metadata(state_path()).and_then(|meta| meta.modified()) {
+        Ok(modified) => modified
+            .elapsed()
+            .map(|age| age.as_secs() > STATE_STALE_SECONDS)
+            .unwrap_or(false),
+        Err(_) => true,
+    }
+}
+
 fn format_time(total_seconds: u64) -> String {
     let h = total_seconds / 3600;
     let m = (total_seconds % 3600) / 60;
@@ -245,7 +260,7 @@ fn format_minutes(total_minutes: u64) -> String {
 }
 
 fn format_seconds(total_seconds: u64) -> String {
-    if total_seconds >= 60 && total_seconds % 60 == 0 {
+    if total_seconds >= 60 && total_seconds.is_multiple_of(60) {
         format_minutes(total_seconds / 60)
     } else if total_seconds >= 60 {
         format!("{}m {}s", total_seconds / 60, total_seconds % 60)
@@ -339,6 +354,9 @@ fn print_current_settings(cfg: &Config) {
         cfg.time.daily_hours, cfg.time.daily_minutes
     );
     match read_state() {
+        Some(_) if state_is_stale() => {
+            println!("  Remaining today: daemon not running (state file is stale)")
+        }
         Some(state) => {
             let status = if state.expired {
                 if state.grace_remaining_seconds > 0 {
@@ -450,9 +468,9 @@ fn have_break_now() -> Result<()> {
         "Requested a {} break. The daemon will lock the screen when it consumes the request.",
         format_minutes(minutes)
     );
-    if read_state().is_none() {
+    if read_state().is_none() || state_is_stale() {
         println!(
-            "Note: daemon state is unavailable; start the service if the break does not begin."
+            "Note: the daemon does not appear to be running; start the service if the break does not begin."
         );
     }
     Ok(())
@@ -1226,6 +1244,12 @@ Item {{
             }}
 
             const state = JSON.parse(xhr.responseText);
+            const nowSeconds = Math.floor(Date.now() / 1000);
+            if (state.updated_at && nowSeconds - state.updated_at > 10) {{
+                mainText = "LCT";
+                subText = "daemon stopped";
+                return;
+            }}
             if (state.expired) {{
                 mainText = "TIME EXPIRED";
                 subText = state.message || "locked until reset";
@@ -1412,9 +1436,79 @@ fn start_service() -> Result<()> {
 
 fn stop_service() -> Result<()> {
     stop_overlay_now()?;
-    run_systemctl(&["stop", SERVICE_NAME])?;
-    println!("Service stopped.");
+
+    // Keep going if the unit is missing or the stop fails: a daemon started
+    // outside systemd still needs to be killed below either way.
+    if let Err(e) = run_systemctl(&["stop", SERVICE_NAME]) {
+        eprintln!("Note: {e}");
+    }
+
+    // Stopping the unit is not proof the daemon is gone — an lct launched
+    // outside systemd survives `systemctl stop` and keeps enforcing.
+    let leftovers = kill_leftover_daemons();
+    if leftovers.is_empty() {
+        println!("Service stopped; no lct daemon is running.");
+    } else {
+        let list = leftovers
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("Warning: an lct daemon is still running (pid {list}) and could not be killed.");
+    }
+
+    if service_path().exists() {
+        println!(
+            "Note: autostart is still enabled, so the service starts again at next login. \
+Use \"Enable/disable autostart service\" to turn that off."
+        );
+    }
     Ok(())
+}
+
+/// Kill any lct daemon owned by this user, whether or not systemd started it.
+/// Returns the PIDs that survived (empty when everything is dead).
+fn kill_leftover_daemons() -> Vec<u32> {
+    let mut pids = pgrep_own("lct");
+
+    for signal in ["-TERM", "-KILL"] {
+        if pids.is_empty() {
+            break;
+        }
+        for pid in &pids {
+            let _ = Command::new("kill")
+                .args([signal, &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        thread::sleep(Duration::from_millis(800));
+        pids = pgrep_own("lct");
+    }
+
+    pids
+}
+
+/// PIDs of processes with exactly this name belonging to the current user.
+fn pgrep_own(name: &str) -> Vec<u32> {
+    let mut command = Command::new("pgrep");
+    command.args(["-x", name]);
+    if let Ok(user) = std::env::var("USER") {
+        command.args(["-u", &user]);
+    }
+
+    command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn run_systemctl(args: &[&str]) -> Result<()> {

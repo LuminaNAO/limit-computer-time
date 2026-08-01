@@ -4,7 +4,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use chrono::{Local, NaiveDate};
@@ -227,6 +227,10 @@ struct State {
     /// Seconds remaining until the earliest-start gate opens.
     #[serde(default)]
     start_remaining_seconds: u64,
+    /// Unix timestamp of the last state write, so readers can tell a live
+    /// countdown from a stale file left behind by a stopped daemon.
+    #[serde(default)]
+    updated_at: u64,
     #[serde(default)]
     message: String,
 }
@@ -254,6 +258,7 @@ impl State {
             on_break: false,
             break_remaining_seconds: 0,
             start_remaining_seconds: start_remaining.unwrap_or(0),
+            updated_at: 0,
             message: "running".to_string(),
         }
     }
@@ -407,7 +412,7 @@ fn main() -> Result<()> {
     }
     apply_budget_change(&mut state, &config);
 
-    write_state(&paths.state_path, &state)?;
+    write_state(&paths.state_path, &mut state)?;
 
     let mut cue_state = CueState::new();
     let mut last_tick = Instant::now();
@@ -506,7 +511,7 @@ fn main() -> Result<()> {
         }
 
         state.locked = locked;
-        write_state(&paths.state_path, &state)?;
+        write_state(&paths.state_path, &mut state)?;
         was_locked = locked;
         thread::sleep(Duration::from_secs(1));
     }
@@ -1007,10 +1012,14 @@ fn load_state(path: &Path) -> Option<State> {
     serde_json::from_str(&content).ok()
 }
 
-fn write_state(path: &Path, state: &State) -> Result<()> {
+fn write_state(path: &Path, state: &mut State) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("failed to create state directory")?;
     }
+    state.updated_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|epoch| epoch.as_secs())
+        .unwrap_or(0);
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_string_pretty(state)?).context("failed to write state")?;
     fs::rename(tmp, path).context("failed to replace state")
