@@ -7,6 +7,9 @@ arch=(x86_64)
 url="https://codeberg.org/LuminaNAO/limit-computer-time"
 license=(AGPL3)
 depends=(gtk3 gtk-layer-shell qt6-tools)
+optdepends+=(
+    "zenity: friendly popup when a paused browser is clicked"
+)
 makedepends=(rust)
 optdepends=(
     "pipewire: alarm sound playback via pw-play"
@@ -33,6 +36,7 @@ package() {
     install -Dm755 target/release/lct "${pkgdir}/usr/bin/lct"
     install -Dm755 target/release/timer-overlay "${pkgdir}/usr/bin/timer-overlay"
     install -Dm755 target/release/limit-computer-time-tui "${pkgdir}/usr/bin/limit-computer-time-tui"
+    install -Dm755 target/release/browser-gate "${pkgdir}/usr/bin/browser-gate"
     install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
     install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

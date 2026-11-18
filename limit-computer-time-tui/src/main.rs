@@ -57,6 +57,12 @@ fn default_max_stint_minutes() -> u64 {
 fn default_min_break_minutes() -> u64 {
     60
 }
+fn default_browser_names() -> Vec<String> {
+    vec!["firefox".to_string(), "chromium".to_string()]
+}
+fn default_browser_lock_min_minutes() -> u64 {
+    5
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct Config {
@@ -74,6 +80,8 @@ struct Config {
     lock: LockConfig,
     #[serde(default)]
     stint: StintConfig,
+    #[serde(default)]
+    browsers: BrowserConfig,
 }
 
 impl Default for Config {
@@ -86,6 +94,7 @@ impl Default for Config {
             audio: AudioConfig::default(),
             lock: LockConfig::default(),
             stint: StintConfig::default(),
+            browsers: BrowserConfig::default(),
         }
     }
 }
@@ -198,6 +207,47 @@ impl Default for StintConfig {
     }
 }
 
+/// Browser pause/resume gate (browser-gate). `mode` decides what happens when
+/// the daily timer expires and when the machine starts:
+///   "off"             browsers always paused at login (parent sets the budget)
+///   "on_expiry"       pause browsers when time runs out, resume on reset
+///   "disabled"        gate never touches browsers automatically
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct BrowserConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_browser_mode")]
+    mode: String,
+    #[serde(default = "default_browser_names")]
+    names: Vec<String>,
+    /// Auto-resume the gate this many minutes after expiry. 0 = stay paused.
+    #[serde(default)]
+    relock_temp_minutes: u64,
+    /// Pause browsers immediately when a break begins.
+    #[serde(default = "default_true")]
+    pause_on_break: bool,
+    /// Minutes after the fix above for the TUI's quick "pause for N minutes".
+    #[serde(default = "default_browser_lock_min_minutes")]
+    quick_minutes: u64,
+}
+
+fn default_browser_mode() -> String {
+    "off".to_string()
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "off".to_string(),
+            names: vec!["firefox".to_string(), "chromium".to_string()],
+            relock_temp_minutes: 0,
+            pause_on_break: true,
+            quick_minutes: 5,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct TimerState {
     remaining_seconds: u64,
@@ -303,6 +353,12 @@ fn main() -> Result<()> {
             "Enable/disable autostart service",
             "Start service now",
             "Stop service now",
+            "Pause browsers now",
+            "Pause browsers for N minutes",
+            "Enable browsers now",
+            "Enable/disable browser lock",
+            "Set browser lock behaviour",
+            "Set browser list",
             "Exit",
         ];
 
@@ -334,7 +390,13 @@ fn main() -> Result<()> {
             16 => toggle_autostart()?,
             17 => start_service()?,
             18 => stop_service()?,
-            19 => {
+            19 => pause_browsers_now(&mut cfg)?,
+            20 => pause_browsers_for(&mut cfg)?,
+            21 => enable_browsers_now(&mut cfg)?,
+            22 => toggle_browser_lock(&mut cfg)?,
+            23 => set_browser_behaviour(&mut cfg)?,
+            24 => set_browser_list(&mut cfg)?,
+            25 => {
                 println!("Goodbye!");
                 break;
             }
@@ -423,6 +485,23 @@ fn print_current_settings(cfg: &Config) {
     } else {
         println!("  Earliest start: disabled");
     }
+    if cfg.browsers.enabled {
+        println!(
+            "  Browser lock: enabled ({}, {})",
+            browser_mode_label(&cfg.browsers.mode),
+            cfg.browsers.names.join(" ")
+        );
+        let gate = gate_status(&cfg.browsers);
+        println!("  Browsers now: {}", gate.summary());
+        if cfg.browsers.relock_temp_minutes > 0 {
+            println!(
+                "  Expiry resume: browsers back after {}",
+                format_minutes(cfg.browsers.relock_temp_minutes)
+            );
+        }
+    } else {
+        println!("  Browser lock: disabled");
+    }
     println!(
         "  Autostart service: {}",
         installed_label(service_path().exists())
@@ -448,6 +527,263 @@ fn installed_label(installed: bool) -> &'static str {
     } else {
         "not installed"
     }
+}
+
+fn browser_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "off" => "paused at login, stays paused",
+        "on_expiry" => "pause when time expires, resume on reset",
+        "disabled" => "never automatic",
+        _ => "unknown mode",
+    }
+}
+
+/// Live gate state for the configured browser list.
+fn gate_status(cfg: &BrowserConfig) -> browser_gate::GateStatus {
+    match browser_gate::Gate::new() {
+        Ok(gate) => gate.status(&cfg.names),
+        Err(_) => browser_gate::GateStatus {
+            state: browser_gate::GateState::Unknown,
+            blocked: Vec::new(),
+            installed: Vec::new(),
+            minutes_left: None,
+            wake_at: None,
+        },
+    }
+}
+
+fn gate() -> Result<browser_gate::Gate> {
+    browser_gate::Gate::new().context("Failed to open browser-gate paths")
+}
+
+fn browser_bin() -> String {
+    find_binary("browser-gate")
+}
+
+fn pause_browsers_now(cfg: &mut Config) -> Result<()> {
+    if cfg.browsers.names.is_empty() {
+        anyhow::bail!("No browsers configured; use \"Set browser list\" first.");
+    }
+    let gate = gate()?;
+    let status = gate.pause(&cfg.browsers.names, None, false, &browser_bin())?;
+    println!("Browsers paused: {}", status.summary());
+    if status.blocked.is_empty() {
+        println!(
+            "Warning: no override launchers were written. Check that the configured browsers exist in /usr/share/applications."
+        );
+    }
+    Ok(())
+}
+
+fn pause_browsers_for(cfg: &mut Config) -> Result<()> {
+    if cfg.browsers.names.is_empty() {
+        anyhow::bail!("No browsers configured; use \"Set browser list\" first.");
+    }
+    let minutes: u64 = Input::new()
+        .with_prompt("Pause browsers for how many minutes")
+        .default(cfg.browsers.quick_minutes.max(1))
+        .validate_with(|value: &u64| -> Result<(), &str> {
+            if (1..=MAX_DAILY_MINUTES).contains(value) {
+                Ok(())
+            } else {
+                Err("must be between 1 minute and 24 hours")
+            }
+        })
+        .interact_text()?;
+
+    let gate = gate()?;
+    let status = gate.pause(&cfg.browsers.names, Some(minutes), false, &browser_bin())?;
+    println!("Browsers paused for {}: {}", format_minutes(minutes), status.summary());
+    cfg.browsers.quick_minutes = minutes;
+    save_config(cfg)?;
+    Ok(())
+}
+
+fn enable_browsers_now(cfg: &mut Config) -> Result<()> {
+    let gate = gate()?;
+    gate.resume(&cfg.browsers.names)?;
+    println!("Browsers enabled.");
+    Ok(())
+}
+
+fn toggle_browser_lock(cfg: &mut Config) -> Result<()> {
+    if cfg.browsers.enabled {
+        println!("\nBrowser lock is currently ENABLED ({}).", browser_mode_label(&cfg.browsers.mode));
+        if Confirm::new()
+            .with_prompt("Disable automatic browser lock?")
+            .default(false)
+            .interact()?
+        {
+            cfg.browsers.enabled = false;
+            save_config(cfg)?;
+            sync_browser_lock(cfg)?;
+            println!("Browser lock disabled. Existing pause state was left as-is; use \"Enable browsers now\" to resume.");
+        }
+    } else {
+        println!("\nBrowser lock is currently DISABLED.");
+        if Confirm::new()
+            .with_prompt("Enable automatic browser lock?")
+            .default(true)
+            .interact()?
+        {
+            cfg.browsers.enabled = true;
+            save_config(cfg)?;
+            sync_browser_lock(cfg)?;
+            println!("Browser lock enabled ({}).", browser_mode_label(&cfg.browsers.mode));
+        }
+    }
+
+    Ok(())
+}
+
+fn set_browser_behaviour(cfg: &mut Config) -> Result<()> {
+    println!("\nBrowser lock behaviour");
+    println!("  1) off       - pause at every login, stays paused until enabled");
+    println!("  2) on_expiry - pause when the daily timer expires, resume on reset");
+    println!("  3) disabled  - no automatic action (manual pause only)");
+
+    let current = match cfg.browsers.mode.as_str() {
+        "off" => 0,
+        "on_expiry" => 1,
+        _ => 2,
+    };
+    let idx = Select::new()
+        .with_prompt("Choose behaviour")
+        .items(&["off (pause at login)", "on_expiry", "disabled"])
+        .default(current)
+        .interact()?;
+    cfg.browsers.mode = match idx {
+        0 => "off".to_string(),
+        1 => "on_expiry".to_string(),
+        _ => "disabled".to_string(),
+    };
+
+    if cfg.browsers.mode == "on_expiry" {
+        let minutes: u64 = Input::new()
+            .with_prompt("Resume browsers automatically N minutes after expiry (0 = stay paused)")
+            .default(cfg.browsers.relock_temp_minutes)
+            .interact_text()?;
+        cfg.browsers.relock_temp_minutes = minutes;
+    }
+
+    let pause_on_break = Confirm::new()
+        .with_prompt("Pause browsers while a break is running?")
+        .default(cfg.browsers.pause_on_break)
+        .interact()?;
+    cfg.browsers.pause_on_break = pause_on_break;
+
+    if !cfg.browsers.enabled {
+        let enable = Confirm::new()
+            .with_prompt("Enable automatic browser lock now?")
+            .default(true)
+            .interact()?;
+        cfg.browsers.enabled = enable;
+    }
+
+    save_config(cfg)?;
+    sync_browser_lock(cfg)?;
+    println!("Browser lock behaviour set to: {}", browser_mode_label(&cfg.browsers.mode));
+    Ok(())
+}
+
+fn set_browser_list(cfg: &mut Config) -> Result<()> {
+    println!("\nCurrently configured browsers: {}", cfg.browsers.names.join(" "));
+    println!("Enter browser names separated by spaces (e.g. firefox chromium).");
+    println!("Names must match a .desktop file in /usr/share/applications.");
+
+    let raw: String = Input::new()
+        .with_prompt("Browser list")
+        .default(cfg.browsers.names.join(" "))
+        .interact_text()?;
+
+    let names: Vec<String> = raw
+        .split_whitespace()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        anyhow::bail!("browser list cannot be empty");
+    }
+    for name in &names {
+        if !plasma_app_exists(name) {
+            println!("Warning: /usr/share/applications/{name}.desktop does not exist; it will be skipped.");
+        }
+    }
+
+    cfg.browsers.names = names;
+    save_config(cfg)?;
+    sync_browser_lock(cfg)?;
+    println!("Browser list set to: {}", cfg.browsers.names.join(" "));
+    Ok(())
+}
+
+fn plasma_app_exists(name: &str) -> bool {
+    Path::new("/usr/share/applications")
+        .join(format!("{name}.desktop"))
+        .exists()
+}
+
+/// Installs or removes the login-time pause unit based on the configured mode.
+fn sync_browser_lock(cfg: &Config) -> Result<()> {
+    if !cfg.browsers.enabled || cfg.browsers.mode != "off" {
+        remove_browser_lock_unit()?;
+        return Ok(());
+    }
+    install_browser_lock_unit(cfg)
+}
+
+fn browser_lock_service_name() -> &'static str {
+    "browser-gate-lock.service"
+}
+
+fn browser_lock_service_path() -> PathBuf {
+    systemd_user_dir().join(browser_lock_service_name())
+}
+
+fn install_browser_lock_unit(cfg: &Config) -> Result<()> {
+    fs::create_dir_all(systemd_user_dir()).context("Failed to create systemd user directory")?;
+    let bin = browser_bin();
+    let names = cfg
+        .browsers
+        .names
+        .iter()
+        .map(|n| format!("--browser {n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let service_content = format!(
+        r#"[Unit]
+Description=Pause browsers at login (browser-gate)
+ConditionPathExists={bin}
+Before=graphical-session.target plasma-workspace.target plasma-workspace-wayland.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={bin} off {names}
+SuccessExitStatus=1
+TimeoutStartSec=30
+
+[Install]
+WantedBy=default.target graphical-session-pre.target
+"#,
+    );
+
+    fs::write(browser_lock_service_path(), service_content)
+        .context("Failed to write browser lock service")?;
+    run_systemctl(&["daemon-reload"])?;
+    run_systemctl(&["enable", browser_lock_service_name()])?;
+    Ok(())
+}
+
+fn remove_browser_lock_unit() -> Result<()> {
+    let path = browser_lock_service_path();
+    if path.exists() {
+        let _ = run_systemctl(&["disable", "--now", browser_lock_service_name()]);
+        fs::remove_file(&path).context("Failed to remove browser lock service")?;
+        run_systemctl(&["daemon-reload"])?;
+    }
+    Ok(())
 }
 
 fn have_break_now() -> Result<()> {

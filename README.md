@@ -12,7 +12,8 @@ License: AGPL-3.0-or-later.
 
 - `lct`: the user service daemon. Owns the timer, state persistence, lock detection, audio cues, and relock grace policy.
 - `timer-overlay`: a GTK layer-shell overlay that reads daemon state from disk and renders the countdown.
-- `limit-computer-time-tui`: an SSH-friendly terminal configurator and installer for the per-user systemd service, Plasma/XDG overlay autostart entry, and optional KDE lock-screen timer integration.
+- `limit-computer-time-tui`: an SSH-friendly terminal configurator and installer for the per-user systemd service, Plasma/XDG autostart entries, optional KDE lock-screen timer integration, and the browser pause gate.
+- `browser-gate`: pauses and resumes web browsers for a restricted account by rewriting user-level `.desktop` launchers (no root). Driven from the TUI and, when configured, automatically by the daemon.
 
 ## Build
 
@@ -42,6 +43,60 @@ For local development:
 cargo check --workspace
 cargo run -p limit-computer-time-tui
 ```
+
+## Browser pause gate
+
+LCT can pause web browsers instead of only locking the screen. This is aimed at a
+child's account: when time runs out, the browser icons stop launching rather than
+the whole desktop locking (or in addition to it).
+
+`browser-gate` rewrites each browser's user-level `.desktop` override in
+`~/.local/share/applications/` so every normal launch path — menu click, taskbar
+pin, desktop icon, link in Discord — runs through a small guard. While paused the
+entries stay visible but read `Firefox (paused)`, and clicking one shows a short
+notice with the remaining time instead of launching. No root is needed, and
+package upgrades cannot undo the overrides because they are user files.
+
+```bash
+browser-gate status          # current state
+browser-gate off             # pause until resumed
+browser-gate off 45          # pause 45 minutes, auto-resume
+browser-gate off --keep      # pause, leave already-open browsers alone
+browser-gate off --browser firefox --browser chromium
+browser-gate on              # resume
+browser-gate toggle
+browser-gate test            # preview the popup a child sees
+```
+
+State and log live in `~/.config/browser-gate/`. Closing running browsers uses a
+graceful `TERM` (`pkill -x`), so sessions are kept.
+
+### Browser config
+
+```toml
+[browsers]
+enabled = true
+mode = "off"                 # off | on_expiry | disabled
+names = ["firefox", "chromium"]
+relock_temp_minutes = 0      # resume N minutes after expiry; 0 = stay paused
+pause_on_break = true        # pause during maximum-stint / manual breaks
+```
+
+Modes:
+
+- `off` — browsers are paused at every login and stay paused until a parent runs
+  `Enable browsers now` / `browser-gate on`. The TUI installs a login-time user
+  unit (`browser-gate-lock.service`) ordered before the Plasma session so the
+  paused launchers are in place before the app menu is read.
+- `on_expiry` — the daemon pauses browsers when the daily timer expires and
+  resumes them at the next reset; with `relock_temp_minutes > 0` it resumes that
+  many minutes after expiry instead. Breaks pause browsers when `pause_on_break`
+  is on.
+- `disabled` — no automatic action; browsers are only paused by hand from the TUI.
+
+Overrides written by the gate are marked with a comment header and anything the
+user had there before is backed up to `*.browser-gate-backup` and restored on
+resume.
 
 ## Configuration
 
@@ -74,6 +129,13 @@ recovery_seconds = 60
 enabled = false
 max_stint_minutes = 120
 min_break_minutes = 60
+
+[browsers]
+enabled = false
+mode = "off"
+names = ["firefox", "chromium"]
+relock_temp_minutes = 0
+pause_on_break = true
 ```
 
 Config and state files are version-tolerant: a file written by an older release loads cleanly (missing keys fall back to defaults), unknown keys from a newer release are ignored, and the daemon backs up and resets a genuinely incompatible config rather than crashing. On startup the daemon stamps the current `version` and rewrites the file so newly added sections appear after an upgrade.

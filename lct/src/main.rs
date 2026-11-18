@@ -10,6 +10,8 @@ use anyhow::{Context, Result};
 use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
+use browser_gate::Gate;
+
 const APP_DIR: &str = "lct";
 const CONFIG_FILE: &str = "config.toml";
 const STATE_FILE: &str = "state.json";
@@ -74,6 +76,47 @@ struct Config {
     lock: LockConfig,
     #[serde(default)]
     stint: StintConfig,
+    #[serde(default)]
+    browsers: BrowserConfig,
+}
+
+/// Automatic browser pause/resume policy. Mirrors the TUI's section of the
+/// same name so both binaries read one config file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BrowserConfig {
+    #[serde(default)]
+    enabled: bool,
+    /// "off" | "on_expiry" | "disabled"
+    #[serde(default = "default_browser_mode")]
+    mode: String,
+    #[serde(default = "default_browser_names")]
+    names: Vec<String>,
+    /// Resume browsers this many minutes after expiry. 0 = stay paused.
+    #[serde(default)]
+    relock_temp_minutes: u64,
+    /// Pause browsers while a break is running.
+    #[serde(default = "default_true")]
+    pause_on_break: bool,
+}
+
+fn default_browser_mode() -> String {
+    "off".to_string()
+}
+
+fn default_browser_names() -> Vec<String> {
+    vec!["firefox".to_string(), "chromium".to_string()]
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "off".to_string(),
+            names: default_browser_names(),
+            relock_temp_minutes: 0,
+            pause_on_break: true,
+        }
+    }
 }
 
 impl Default for Config {
@@ -86,6 +129,7 @@ impl Default for Config {
             audio: AudioConfig::default(),
             lock: LockConfig::default(),
             stint: StintConfig::default(),
+            browsers: BrowserConfig::default(),
         }
     }
 }
@@ -417,6 +461,11 @@ fn main() -> Result<()> {
     let mut cue_state = CueState::new();
     let mut last_tick = Instant::now();
     let mut grace_policy = GracePolicy::new();
+    let mut browser_tracker = BrowserTracker::new();
+    let browser_gate = Gate::new().ok();
+    if browser_gate.is_none() {
+        eprintln!("lct: browser-gate paths unavailable; browser policy disabled");
+    }
     let mut away_streak_seconds: u64 = 0;
     let mut was_locked = is_screen_locked();
 
@@ -510,10 +559,116 @@ fn main() -> Result<()> {
             }
         }
 
+        sync_browser_policy(&config, &state, &mut browser_tracker, browser_gate.as_ref());
+
         state.locked = locked;
         write_state(&paths.state_path, &mut state)?;
         was_locked = locked;
         thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Last browser-gate action the daemon applied, so a policy tick only acts on
+/// real transitions (pause/resume rebuilds the KDE menu cache, which is not
+/// something to do every second).
+struct BrowserTracker {
+    applied: Option<bool>,
+    expiry_pause_at: Option<Instant>,
+}
+
+impl BrowserTracker {
+    fn new() -> Self {
+        Self {
+            applied: None,
+            expiry_pause_at: None,
+        }
+    }
+}
+
+/// Desired browser state derived from the current timer state.
+/// `Some(true)` = browsers should be paused, `Some(false)` = enabled,
+/// `None` = the daemon should not touch browsers at all.
+fn browsers_desired(config: &Config, state: &State, tracker: &BrowserTracker) -> Option<bool> {
+    let b = &config.browsers;
+    if !b.enabled || b.mode == "disabled" {
+        return None;
+    }
+    // "off" is handled by the login-time systemd unit; the daemon does not
+    // fight a parent who manually enabled browsers mid-session.
+    if b.mode != "on_expiry" {
+        return None;
+    }
+
+    if state.on_break && b.pause_on_break {
+        return Some(true);
+    }
+    if state.expired {
+        if b.relock_temp_minutes == 0 {
+            return Some(true);
+        }
+        // Temporary pause: the gate's own auto-resume may already have fired.
+        return match tracker.expiry_pause_at {
+            Some(at) => Some(at.elapsed() < Duration::from_secs(b.relock_temp_minutes * 60)),
+            None => Some(true),
+        };
+    }
+
+    Some(false)
+}
+
+/// Apply the browser policy when it changed since the last tick. Failures are
+/// logged and swallowed: a missing browser or a broken gate must never take
+/// the time-limit daemon down.
+fn sync_browser_policy(
+    config: &Config,
+    state: &State,
+    tracker: &mut BrowserTracker,
+    gate: Option<&Gate>,
+) {
+    let Some(gate) = gate else {
+        return;
+    };
+    let desired = browsers_desired(config, state, tracker);
+    if desired.is_none() || desired == tracker.applied {
+        if desired.is_none() {
+            tracker.applied = None;
+            tracker.expiry_pause_at = None;
+        }
+        return;
+    }
+
+    let names = &config.browsers.names;
+    let bin = browser_gate::resolve_bin();
+    match desired {
+        Some(true) => {
+            // A break has a length; expiry may have a temporary resume window.
+            let minutes = if state.on_break {
+                Some(state.break_remaining_seconds.div_ceil(60).max(1))
+            } else {
+                match config.browsers.relock_temp_minutes {
+                    0 => None,
+                    n => Some(n),
+                }
+            };
+            match gate.pause(names, minutes, false, &bin) {
+                Ok(_) => {
+                    eprintln!("lct: browsers paused ({})", state.message);
+                    tracker.applied = Some(true);
+                    if state.expired && !state.on_break {
+                        tracker.expiry_pause_at = Some(Instant::now());
+                    }
+                }
+                Err(e) => eprintln!("lct: could not pause browsers: {e}"),
+            }
+        }
+        Some(false) | None => match gate.resume(names) {
+            Ok(_) => {
+                eprintln!("lct: browsers enabled");
+                tracker.applied = Some(false);
+                tracker.expiry_pause_at = None;
+            }
+            Err(e) => eprintln!("lct: could not enable browsers: {e}"),
+        },
     }
 }
 
@@ -1424,5 +1579,93 @@ mod tests {
         let config: Config = toml::from_str(toml_str).expect("should parse");
         assert_eq!(config.time.earliest_start, None);
         assert_eq!(config.earliest_start_seconds(), None);
+    }
+}
+
+#[cfg(test)]
+mod browser_policy_tests {
+    use super::*;
+
+    fn cfg(mode: &str, temp: u64, pause_on_break: bool) -> Config {
+        let mut c = Config::default();
+        c.browsers.enabled = true;
+        c.browsers.mode = mode.to_string();
+        c.browsers.relock_temp_minutes = temp;
+        c.browsers.pause_on_break = pause_on_break;
+        c
+    }
+
+    fn fresh() -> State {
+        State::fresh(&Config::default(), Local::now().date_naive())
+    }
+
+    #[test]
+    fn disabled_never_touches_browsers() {
+        let c = cfg("disabled", 0, true);
+        let t = BrowserTracker::new();
+        assert_eq!(browsers_desired(&c, &fresh(), &t), None);
+    }
+
+    #[test]
+    fn off_mode_is_left_to_login_unit() {
+        let c = cfg("off", 0, true);
+        let t = BrowserTracker::new();
+        assert_eq!(browsers_desired(&c, &fresh(), &t), None);
+    }
+
+    #[test]
+    fn enabled_flag_off_means_no_action() {
+        let mut c = cfg("on_expiry", 0, true);
+        c.browsers.enabled = false;
+        let t = BrowserTracker::new();
+        assert_eq!(browsers_desired(&c, &fresh(), &t), None);
+    }
+
+    #[test]
+    fn running_keeps_browsers_enabled() {
+        let c = cfg("on_expiry", 0, true);
+        let t = BrowserTracker::new();
+        assert_eq!(browsers_desired(&c, &fresh(), &t), Some(false));
+    }
+
+    #[test]
+    fn expiry_pauses_permanently_when_temp_is_zero() {
+        let c = cfg("on_expiry", 0, true);
+        let mut s = fresh();
+        s.expired = true;
+        let t = BrowserTracker::new();
+        assert_eq!(browsers_desired(&c, &s, &t), Some(true));
+    }
+
+    #[test]
+    fn break_pauses_browsers_when_enabled() {
+        let c = cfg("on_expiry", 0, true);
+        let mut s = fresh();
+        s.on_break = true;
+        s.break_remaining_seconds = 900;
+        let t = BrowserTracker::new();
+        assert_eq!(browsers_desired(&c, &s, &t), Some(true));
+    }
+
+    #[test]
+    fn break_respects_pause_on_break_off() {
+        let c = cfg("on_expiry", 0, false);
+        let mut s = fresh();
+        s.on_break = true;
+        let t = BrowserTracker::new();
+        assert_eq!(browsers_desired(&c, &s, &t), Some(false));
+    }
+
+    #[test]
+    fn expiry_temp_window_expires() {
+        let c = cfg("on_expiry", 1, true);
+        let mut s = fresh();
+        s.expired = true;
+        let mut t = BrowserTracker::new();
+        // No pause applied yet: demand pause.
+        assert_eq!(browsers_desired(&c, &s, &t), Some(true));
+        // Simulate the pause having happened a while ago.
+        t.expiry_pause_at = Some(Instant::now() - Duration::from_secs(120));
+        assert_eq!(browsers_desired(&c, &s, &t), Some(false));
     }
 }
