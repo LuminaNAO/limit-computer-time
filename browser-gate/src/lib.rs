@@ -390,7 +390,7 @@ impl Gate {
                 Some(w) => format!("Browsers are sleeping for {left} more minutes. Back at {w}!"),
                 None => format!("Browsers are sleeping for {left} more minutes."),
             },
-            None => "Browsers are sleeping. Mana will wake them up later.".to_string(),
+            None => "Browsers are sleeping. A grown-up will wake them up later.".to_string(),
         };
         msg.push_str("\nFor now: games!");
 
