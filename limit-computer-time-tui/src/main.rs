@@ -2013,3 +2013,68 @@ fn home_dir() -> PathBuf {
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| PathBuf::from("."))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browsers_section_survives_toml_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.browsers.enabled = true;
+        cfg.browsers.mode = "on_expiry".to_string();
+        cfg.browsers.names = vec!["firefox".to_string(), "librewolf".to_string()];
+        cfg.browsers.relock_temp_minutes = 15;
+        cfg.browsers.pause_on_break = false;
+
+        let written = toml::to_string_pretty(&cfg).expect("serialize");
+        assert!(written.contains("[browsers]"), "section missing:\n{written}");
+
+        let parsed: Config = toml::from_str(&written).expect("parse");
+        assert!(parsed.browsers.enabled);
+        assert_eq!(parsed.browsers.mode, "on_expiry");
+        assert_eq!(parsed.browsers.names.len(), 2);
+        assert_eq!(parsed.browsers.relock_temp_minutes, 15);
+        assert!(!parsed.browsers.pause_on_break);
+    }
+
+    #[test]
+    fn config_without_browsers_section_loads_with_defaults() {
+        // A config written by the older 1.0.7 daemon has no [browsers] section.
+        let legacy = r#"
+version = 1
+[time]
+daily_hours = 2
+daily_minutes = 30
+[lock]
+grace_seconds = 30
+[stint]
+enabled = true
+max_stint_minutes = 60
+"#;
+        let cfg: Config = toml::from_str(legacy).expect("legacy config must load");
+        assert_eq!(cfg.time.daily_hours, 2);
+        assert_eq!(cfg.lock.grace_seconds, 30);
+        assert!(cfg.stint.enabled);
+        // defaults fill in
+        assert!(!cfg.browsers.enabled);
+        assert_eq!(cfg.browsers.mode, "off");
+        assert_eq!(cfg.browsers.names, vec!["firefox".to_string(), "chromium".to_string()]);
+        assert!(cfg.browsers.pause_on_break);
+    }
+
+    #[test]
+    fn unknown_browser_keys_from_newer_version_are_ignored() {
+        let newer = r#"
+version = 1
+[browsers]
+enabled = true
+mode = "off"
+names = ["firefox"]
+some_future_key = 42
+"#;
+        let cfg: Config = toml::from_str(newer).expect("forward-compatible");
+        assert!(cfg.browsers.enabled);
+        assert_eq!(cfg.browsers.names, vec!["firefox".to_string()]);
+    }
+}
