@@ -1,0 +1,131 @@
+//! End-to-end checks of the password flags, run against the built binary in a
+//! temporary HOME. PATH is emptied so nothing on the host can be started.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "lct-tui-cli-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(path.join("empty-path")).unwrap();
+        Self(path)
+    }
+
+    fn password_file(&self) -> PathBuf {
+        self.0.join(".config/lct/password")
+    }
+
+    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_limit-computer-time-tui"));
+        command
+            .args(args)
+            .env_clear()
+            .env("HOME", &self.0)
+            .env("PATH", self.0.join("empty-path"))
+            .stdin(Stdio::null());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command.output().unwrap()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn set_change_and_unset_without_a_terminal() {
+    let home = Home::new("set");
+
+    let out = home.run(&["--set-password", "--new-password", "first"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(home.password_file()).unwrap(), "first");
+    assert_eq!(mode(&home.password_file()), 0o600);
+
+    // Changing needs the current password.
+    let out = home.run(&["--set-password", "--new-password", "second"], &[]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--password"), "{}", stderr(&out));
+    let out = home.run(
+        &["--set-password", "--password", "wrong", "--new-password", "second"],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("wrong password"));
+    assert_eq!(fs::read_to_string(home.password_file()).unwrap(), "first");
+
+    let out = home.run(
+        &["--set-password", "--password=first", "--new-password=second"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(home.password_file()).unwrap(), "second");
+
+    // The new password can come from the environment too.
+    let out = home.run(
+        &["--set-password"],
+        &[("LCT_PASSWORD", "second"), ("LCT_NEW_PASSWORD", "third")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(home.password_file()).unwrap(), "third");
+
+    let out = home.run(&["--unset-password", "--password", "nope"], &[]);
+    assert!(!out.status.success());
+    assert!(home.password_file().exists());
+
+    let out = home.run(&["--unset-password"], &[("LCT_PASSWORD", "third")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!home.password_file().exists());
+
+    let out = home.run(&["--unset-password"], &[]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("No password is set"));
+}
+
+#[test]
+fn menu_is_refused_with_a_wrong_password() {
+    let home = Home::new("menu");
+    let out = home.run(&["--set-password", "--new-password", "pw"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = home.run(&["--password", "bad"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("wrong password"));
+    // Refused before any menu output.
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("Configuration"));
+
+    let out = home.run(&[], &[("LCT_PASSWORD", "bad")]);
+    assert_eq!(out.status.code(), Some(1));
+
+    // No terminal and no password given: says how to pass it.
+    let out = home.run(&[], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("LCT_PASSWORD"), "{}", stderr(&out));
+}
+
+#[test]
+fn empty_new_password_is_rejected() {
+    let home = Home::new("empty");
+    let out = home.run(&["--set-password", "--new-password", ""], &[]);
+    assert!(!out.status.success());
+    assert!(!home.password_file().exists());
+}

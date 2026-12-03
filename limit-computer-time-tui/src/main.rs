@@ -10,6 +10,7 @@ use dialoguer::{Confirm, FuzzySelect, Input, Select};
 
 use lct_common::config::{parse_hhmm, BrowserConfig, Config, MAX_DAILY_MINUTES};
 use lct_common::desktop::{find_binary, lock_screen, play_alarm, speak, which};
+use lct_common::password::{self, TerminalPrompt};
 use lct_common::paths::Paths;
 use lct_common::state::{format_hms, state_is_stale, BreakRequest, State};
 
@@ -23,7 +24,15 @@ const USAGE: &str = "\
 limit-computer-time-tui: configure Limit Computer Time
 
   limit-computer-time-tui                     open the menu
-  limit-computer-time-tui --version";
+  limit-computer-time-tui --set-password      set or change the parent password
+  limit-computer-time-tui --unset-password    remove the parent password
+  limit-computer-time-tui --version
+
+Options:
+  --password PW       the current password, for scripts (or set LCT_PASSWORD)
+  --new-password PW   the new password for --set-password (or set LCT_NEW_PASSWORD)
+
+Without --password a terminal prompt asks for it, with input hidden.";
 
 static PATHS: OnceLock<Paths> = OnceLock::new();
 
@@ -34,6 +43,8 @@ fn paths() -> &'static Paths {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cmd {
     Menu,
+    SetPassword,
+    UnsetPassword,
     Help,
     Version,
 }
@@ -41,10 +52,16 @@ enum Cmd {
 #[derive(Debug, PartialEq, Eq)]
 struct Cli {
     command: Cmd,
+    password: Option<String>,
+    new_password: Option<String>,
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli> {
-    let mut cli = Cli { command: Cmd::Menu };
+    let mut cli = Cli {
+        command: Cmd::Menu,
+        password: None,
+        new_password: None,
+    };
     let set_command = |cli: &mut Cli, command: Cmd| -> Result<()> {
         if cli.command != Cmd::Menu {
             bail!("give only one command (see --help)");
@@ -53,12 +70,30 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
         Ok(())
     };
 
-    for arg in args {
-        match arg.as_str() {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value = |name: &str| -> Result<String> {
+            inline
+                .clone()
+                .or_else(|| iter.next().cloned())
+                .with_context(|| format!("{name} needs a value"))
+        };
+        match flag {
+            "--password" => cli.password = Some(value("--password")?),
+            "--new-password" => cli.new_password = Some(value("--new-password")?),
+            "--set-password" => set_command(&mut cli, Cmd::SetPassword)?,
+            "--unset-password" => set_command(&mut cli, Cmd::UnsetPassword)?,
             "-h" | "--help" => set_command(&mut cli, Cmd::Help)?,
             "-V" | "--version" => set_command(&mut cli, Cmd::Version)?,
             other => bail!("unknown argument: {other} (see --help)"),
         }
+    }
+    if cli.new_password.is_some() && cli.command != Cmd::SetPassword {
+        bail!("--new-password only goes with --set-password");
     }
     Ok(cli)
 }
@@ -82,12 +117,55 @@ fn run(args: &[String]) -> Result<()> {
             println!("limit-computer-time-tui v{}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Cmd::Menu => {}
+        _ => {}
     }
 
-    let _ = PATHS.set(Paths::new()?);
-    menu()?;
+    // Under sudo, keep using the invoking user's config and password.
+    let _ = PATHS.set(Paths::under(&password::invoking_home()?));
+    let password_file = &paths().password;
+    let supplied = cli.password.as_deref();
+    let mut prompt = TerminalPrompt;
+
+    match cli.command {
+        Cmd::SetPassword => {
+            let had_one = password::is_set(password_file);
+            password::set(password_file, supplied, cli.new_password.as_deref(), &mut prompt)?;
+            chown_to_invoking_user(password_file);
+            println!(
+                "Password {} ({}).",
+                if had_one { "changed" } else { "set" },
+                password_file.display()
+            );
+        }
+        Cmd::UnsetPassword => {
+            if password::unset(password_file, supplied, &mut prompt)? {
+                println!("Password removed.");
+            } else {
+                println!("No password is set.");
+            }
+        }
+        Cmd::Menu => {
+            password::authorize(password_file, supplied, &mut prompt)?;
+            menu()?;
+        }
+        Cmd::Help | Cmd::Version => unreachable!("handled above"),
+    }
     Ok(())
+}
+
+/// A password file written under sudo belongs to root; hand it (and the
+/// config directory, if sudo created it) back to the person whose home it is
+/// in, so the TUI can read it without sudo.
+fn chown_to_invoking_user(path: &Path) {
+    if !password::running_as_root() {
+        return;
+    }
+    let ids = |var: &str| std::env::var(var).ok().and_then(|v| v.parse::<u32>().ok());
+    if let (Some(uid), Some(gid)) = (ids("SUDO_UID"), ids("SUDO_GID")) {
+        for target in [Some(path), path.parent()].into_iter().flatten() {
+            let _ = std::os::unix::fs::chown(target, Some(uid), Some(gid));
+        }
+    }
 }
 
 type Action = fn(&mut Config) -> Result<()>;
@@ -120,6 +198,8 @@ const MENU: &[(&str, Action)] = &[
     ("Enable/disable browser lock", toggle_browser_lock),
     ("Set browser lock behaviour", set_browser_behaviour),
     ("Set browser list", set_browser_list),
+    ("Set/change password", |_| set_password_from_menu()),
+    ("Remove password", |_| unset_password_from_menu()),
 ];
 
 fn menu() -> Result<()> {
@@ -167,6 +247,24 @@ fn load_config() -> Config {
 
 fn save_config(cfg: &Config) -> Result<()> {
     cfg.save(&paths().config)
+}
+
+/// Same checks as `--set-password`: the current password first, then the new
+/// one twice.
+fn set_password_from_menu() -> Result<()> {
+    let file = &paths().password;
+    password::set(file, None, None, &mut TerminalPrompt)?;
+    println!("Password saved. The menu and loosening commands now ask for it.");
+    Ok(())
+}
+
+fn unset_password_from_menu() -> Result<()> {
+    if password::unset(&paths().password, None, &mut TerminalPrompt)? {
+        println!("Password removed.");
+    } else {
+        println!("No password is set.");
+    }
+    Ok(())
 }
 
 fn format_minutes(total_minutes: u64) -> String {
@@ -291,6 +389,14 @@ fn print_current_settings(cfg: &Config) {
     println!(
         "  Lock screen timer: {}",
         installed_label(lockscreen_shell_override_dir().exists())
+    );
+    println!(
+        "  Password: {}",
+        if password::is_set(&paths().password) {
+            "set"
+        } else {
+            "not set"
+        }
     );
     println!();
 }
@@ -1706,17 +1812,35 @@ some_future_key = 42
     fn no_arguments_opens_the_menu() {
         let cli = parse_cli(&[]).unwrap();
         assert_eq!(cli.command, Cmd::Menu);
+        assert_eq!(cli.password, None);
+    }
+
+    #[test]
+    fn password_flags_parse_in_both_forms() {
+        let cli = parse_cli(&args(&["--password", "a b", "--unset-password"])).unwrap();
+        assert_eq!(cli.command, Cmd::UnsetPassword);
+        assert_eq!(cli.password.as_deref(), Some("a b"));
+
+        let cli = parse_cli(&args(&["--set-password", "--password=old", "--new-password=x=y"]))
+            .unwrap();
+        assert_eq!(cli.command, Cmd::SetPassword);
+        assert_eq!(cli.password.as_deref(), Some("old"));
+        assert_eq!(cli.new_password.as_deref(), Some("x=y"));
     }
 
     #[test]
     fn bad_command_lines_are_rejected() {
+        assert!(parse_cli(&args(&["--password"])).is_err());
         assert!(parse_cli(&args(&["--bogus"])).is_err());
-        assert!(parse_cli(&args(&["--help", "--version"])).is_err());
+        assert!(parse_cli(&args(&["--set-password", "--unset-password"])).is_err());
+        assert!(parse_cli(&args(&["--new-password", "x"])).is_err());
     }
 
     #[test]
     fn every_command_parses() {
         for (flag, cmd) in [
+            ("--set-password", Cmd::SetPassword),
+            ("--unset-password", Cmd::UnsetPassword),
             ("--help", Cmd::Help),
             ("--version", Cmd::Version),
         ] {

@@ -4,6 +4,7 @@ use anyhow::{bail, Result};
 use browser_gate::Gate;
 use lct_common::config::Config;
 use lct_common::desktop::find_binary;
+use lct_common::password::{self, TerminalPrompt};
 use lct_common::paths::Paths;
 
 const USAGE: &str = "\
@@ -19,7 +20,11 @@ browser-gate: pause/resume browsers for a restricted account
 
 Aliases: disable|deny = off, enable|allow = on
 --browser NAME (repeatable) picks browsers; default is [browsers].names
-from ~/.config/lct/config.toml, or firefox chromium.";
+from ~/.config/lct/config.toml, or firefox chromium.
+
+When a parent password is set (limit-computer-time-tui --set-password),
+'on', 'toggle' and a timed 'off N' while browsers are paused ask for it.
+--password PW (or LCT_PASSWORD) supplies it without a prompt.";
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -51,6 +56,7 @@ fn run(argv: &[String]) -> Result<()> {
     let mut cmd: Option<String> = None;
     let mut minutes: Option<u64> = None;
     let mut keep = false;
+    let mut supplied_password: Option<String> = None;
     let mut browsers: Vec<String> = Vec::new();
     let mut rest: Vec<String> = Vec::new();
 
@@ -58,6 +64,13 @@ fn run(argv: &[String]) -> Result<()> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--keep" | "-k" => keep = true,
+            "--password" => match iter.next() {
+                Some(v) => supplied_password = Some(v.clone()),
+                None => return Err(usage_error("--password needs a value")),
+            },
+            a if a.starts_with("--password=") => {
+                supplied_password = Some(a["--password=".len()..].to_string());
+            }
             "--browser" => match iter.next() {
                 Some(v) => browsers.push(v.clone()),
                 None => return Err(usage_error("--browser needs a name")),
@@ -86,6 +99,14 @@ fn run(argv: &[String]) -> Result<()> {
     };
     let bin = find_binary("browser-gate");
     let gate = Gate::new()?;
+
+    if loosens(&cmd, minutes, || gate.status(&names).is_locked()) {
+        password::authorize(
+            &password::path()?,
+            supplied_password.as_deref(),
+            &mut TerminalPrompt,
+        )?;
+    }
 
     match cmd.as_str() {
         "status" => print_status(&gate, &names),
@@ -121,6 +142,17 @@ fn run(argv: &[String]) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Commands that can give browsers back: resuming, toggling, and a timed
+/// pause while browsers are already paused (it would replace a longer or
+/// open-ended pause). Pausing without a time limit only ever tightens.
+fn loosens(cmd: &str, minutes: Option<u64>, paused_now: impl FnOnce() -> bool) -> bool {
+    match cmd {
+        "on" | "enable" | "allow" | "toggle" => true,
+        "off" | "disable" | "deny" => minutes.is_some() && paused_now(),
+        _ => false,
+    }
 }
 
 /// `[browsers].names` from the LCT config, so `browser-gate on` resumes the
@@ -159,3 +191,21 @@ fn print_status(gate: &Gate, names: &[String]) {
     println!("  log        : {}", gate.paths.log.display());
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loosening_commands_are_recognised() {
+        for cmd in ["on", "enable", "allow", "toggle"] {
+            assert!(loosens(cmd, None, || false), "{cmd}");
+        }
+        assert!(!loosens("off", None, || true));
+        assert!(!loosens("off", Some(30), || false));
+        assert!(loosens("off", Some(30), || true));
+        assert!(loosens("deny", Some(1), || true));
+        for cmd in ["status", "test", "_clicked", "_tick"] {
+            assert!(!loosens(cmd, None, || true), "{cmd}");
+        }
+    }
+}
