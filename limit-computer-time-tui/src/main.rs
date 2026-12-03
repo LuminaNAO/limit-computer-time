@@ -13,6 +13,7 @@ use lct_common::desktop::{find_binary, lock_screen, play_alarm, speak, which};
 use lct_common::password::{self, TerminalPrompt};
 use lct_common::paths::Paths;
 use lct_common::state::{format_hms, state_is_stale, BreakRequest, State};
+use lct_common::youtube::{self, PolicyPaths};
 
 const SERVICE_NAME: &str = "lct.service";
 const OVERLAY_DESKTOP_FILE: &str = "lct-overlay.desktop";
@@ -26,6 +27,9 @@ limit-computer-time-tui: configure Limit Computer Time
   limit-computer-time-tui                     open the menu
   limit-computer-time-tui --set-password      set or change the parent password
   limit-computer-time-tui --unset-password    remove the parent password
+  limit-computer-time-tui --block-youtube     block YouTube in Firefox/Chromium/Chrome (needs sudo)
+  limit-computer-time-tui --unblock-youtube   remove that block (needs sudo and the password)
+  limit-computer-time-tui --youtube-status    show whether YouTube is blocked
   limit-computer-time-tui --version
 
 Options:
@@ -45,6 +49,9 @@ enum Cmd {
     Menu,
     SetPassword,
     UnsetPassword,
+    BlockYoutube,
+    UnblockYoutube,
+    YoutubeStatus,
     Help,
     Version,
 }
@@ -87,6 +94,9 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
             "--new-password" => cli.new_password = Some(value("--new-password")?),
             "--set-password" => set_command(&mut cli, Cmd::SetPassword)?,
             "--unset-password" => set_command(&mut cli, Cmd::UnsetPassword)?,
+            "--block-youtube" => set_command(&mut cli, Cmd::BlockYoutube)?,
+            "--unblock-youtube" => set_command(&mut cli, Cmd::UnblockYoutube)?,
+            "--youtube-status" => set_command(&mut cli, Cmd::YoutubeStatus)?,
             "-h" | "--help" => set_command(&mut cli, Cmd::Help)?,
             "-V" | "--version" => set_command(&mut cli, Cmd::Version)?,
             other => bail!("unknown argument: {other} (see --help)"),
@@ -120,9 +130,10 @@ fn run(args: &[String]) -> Result<()> {
         _ => {}
     }
 
-    // Under sudo, keep using the invoking user's config and password.
-    let _ = PATHS.set(Paths::under(&password::invoking_home()?));
-    let password_file = &paths().password;
+    let _ = PATHS.set(Paths::new()?);
+    // Under sudo (needed for the YouTube block) the password is still the
+    // invoking user's, not root's.
+    let password_file = &password::path()?;
     let supplied = cli.password.as_deref();
     let mut prompt = TerminalPrompt;
 
@@ -143,6 +154,14 @@ fn run(args: &[String]) -> Result<()> {
             } else {
                 println!("No password is set.");
             }
+        }
+        Cmd::BlockYoutube => block_youtube()?,
+        Cmd::UnblockYoutube => {
+            password::authorize(password_file, supplied, &mut prompt)?;
+            unblock_youtube()?;
+        }
+        Cmd::YoutubeStatus => {
+            println!("YouTube: {}", youtube::status(&PolicyPaths::system()).as_str());
         }
         Cmd::Menu => {
             password::authorize(password_file, supplied, &mut prompt)?;
@@ -165,6 +184,31 @@ fn chown_to_invoking_user(path: &Path) {
         for target in [Some(path), path.parent()].into_iter().flatten() {
             let _ = std::os::unix::fs::chown(target, Some(uid), Some(gid));
         }
+    }
+}
+
+fn block_youtube() -> Result<()> {
+    youtube::block(&PolicyPaths::system()).map_err(sudo_hint)?;
+    println!("YouTube blocked in Firefox, Chromium and Chrome. Restart open browsers to apply.");
+    Ok(())
+}
+
+fn unblock_youtube() -> Result<()> {
+    youtube::unblock(&PolicyPaths::system()).map_err(sudo_hint)?;
+    println!("YouTube unblocked. Restart open browsers to apply.");
+    Ok(())
+}
+
+/// Turn a permission error on the policy files into a plain instruction. The
+/// tool never runs sudo itself.
+fn sudo_hint(err: anyhow::Error) -> anyhow::Error {
+    if youtube::is_permission_error(&err) {
+        anyhow::anyhow!(
+            "browser policies live in /etc and need root: run with sudo, e.g. \
+             sudo limit-computer-time-tui --block-youtube ({err:#})"
+        )
+    } else {
+        err
     }
 }
 
@@ -198,6 +242,7 @@ const MENU: &[(&str, Action)] = &[
     ("Enable/disable browser lock", toggle_browser_lock),
     ("Set browser lock behaviour", set_browser_behaviour),
     ("Set browser list", set_browser_list),
+    ("Block/unblock YouTube", |_| toggle_youtube()),
     ("Set/change password", |_| set_password_from_menu()),
     ("Remove password", |_| unset_password_from_menu()),
 ];
@@ -249,17 +294,38 @@ fn save_config(cfg: &Config) -> Result<()> {
     cfg.save(&paths().config)
 }
 
+fn toggle_youtube() -> Result<()> {
+    let policy = PolicyPaths::system();
+    let state = youtube::status(&policy);
+    println!("\nYouTube is currently {}.", state.as_str());
+    if state == youtube::BlockState::Blocked {
+        if Confirm::new()
+            .with_prompt("Unblock YouTube?")
+            .default(false)
+            .interact()?
+        {
+            unblock_youtube()?;
+        }
+    } else if Confirm::new()
+        .with_prompt("Block YouTube in Firefox, Chromium and Chrome?")
+        .default(true)
+        .interact()?
+    {
+        block_youtube()?;
+    }
+    Ok(())
+}
+
 /// Same checks as `--set-password`: the current password first, then the new
 /// one twice.
 fn set_password_from_menu() -> Result<()> {
-    let file = &paths().password;
-    password::set(file, None, None, &mut TerminalPrompt)?;
+    password::set(&password::path()?, None, None, &mut TerminalPrompt)?;
     println!("Password saved. The menu and loosening commands now ask for it.");
     Ok(())
 }
 
 fn unset_password_from_menu() -> Result<()> {
-    if password::unset(&paths().password, None, &mut TerminalPrompt)? {
+    if password::unset(&password::path()?, None, &mut TerminalPrompt)? {
         println!("Password removed.");
     } else {
         println!("No password is set.");
@@ -391,8 +457,12 @@ fn print_current_settings(cfg: &Config) {
         installed_label(lockscreen_shell_override_dir().exists())
     );
     println!(
+        "  YouTube: {}",
+        youtube::status(&PolicyPaths::system()).as_str()
+    );
+    println!(
         "  Password: {}",
-        if password::is_set(&paths().password) {
+        if password::path().is_ok_and(|p| password::is_set(&p)) {
             "set"
         } else {
             "not set"
@@ -1817,8 +1887,8 @@ some_future_key = 42
 
     #[test]
     fn password_flags_parse_in_both_forms() {
-        let cli = parse_cli(&args(&["--password", "a b", "--unset-password"])).unwrap();
-        assert_eq!(cli.command, Cmd::UnsetPassword);
+        let cli = parse_cli(&args(&["--password", "a b", "--unblock-youtube"])).unwrap();
+        assert_eq!(cli.command, Cmd::UnblockYoutube);
         assert_eq!(cli.password.as_deref(), Some("a b"));
 
         let cli = parse_cli(&args(&["--set-password", "--password=old", "--new-password=x=y"]))
@@ -1837,10 +1907,13 @@ some_future_key = 42
     }
 
     #[test]
-    fn every_command_parses() {
+    fn every_youtube_and_password_command_parses() {
         for (flag, cmd) in [
             ("--set-password", Cmd::SetPassword),
             ("--unset-password", Cmd::UnsetPassword),
+            ("--block-youtube", Cmd::BlockYoutube),
+            ("--unblock-youtube", Cmd::UnblockYoutube),
+            ("--youtube-status", Cmd::YoutubeStatus),
             ("--help", Cmd::Help),
             ("--version", Cmd::Version),
         ] {

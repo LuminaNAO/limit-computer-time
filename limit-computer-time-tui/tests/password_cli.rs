@@ -129,3 +129,58 @@ fn empty_new_password_is_rejected() {
     assert!(!out.status.success());
     assert!(!home.password_file().exists());
 }
+
+#[test]
+fn youtube_block_and_gated_unblock_on_a_temp_policy_root() {
+    let home = Home::new("youtube");
+    let root = home.0.join("policy-root");
+    let root_str = root.to_str().unwrap().to_string();
+    let policy = [("LCT_POLICY_ROOT", root_str.as_str())];
+    let firefox = root.join("etc/firefox/policies/policies.json");
+    fs::create_dir_all(firefox.parent().unwrap()).unwrap();
+    fs::write(&firefox, r#"{"policies":{"DisableTelemetry":true}}"#).unwrap();
+
+    let out = home.run(&["--youtube-status"], &policy);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not blocked"));
+
+    // Blocking only tightens, so it needs no password.
+    let out = home.run(&["--set-password", "--new-password", "pw"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = home.run(&["--block-youtube"], &policy);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let merged = fs::read_to_string(&firefox).unwrap();
+    assert!(merged.contains("DisableTelemetry"), "{merged}");
+    assert!(merged.contains("*://*.youtube.com/*"), "{merged}");
+    assert!(root
+        .join("etc/chromium/policies/managed/lct-youtube.json")
+        .exists());
+    let out = home.run(&["--youtube-status"], &policy);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("YouTube: blocked"));
+
+    let out = home.run(&["--unblock-youtube"], &policy);
+    assert_eq!(out.status.code(), Some(1));
+    let out = home.run(&["--unblock-youtube", "--password", "bad"], &policy);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(fs::read_to_string(&firefox).unwrap().contains("youtube"));
+
+    let out = home.run(&["--unblock-youtube", "--password", "pw"], &policy);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let restored = fs::read_to_string(&firefox).unwrap();
+    assert!(!restored.contains("youtube"), "{restored}");
+    assert!(restored.contains("DisableTelemetry"));
+    assert!(!root
+        .join("etc/chromium/policies/managed/lct-youtube.json")
+        .exists());
+}
+
+#[test]
+fn youtube_block_without_permission_says_run_with_sudo() {
+    let home = Home::new("youtube-perm");
+    let root = home.0.join("readonly-root");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = home.run(&["--block-youtube"], &[("LCT_POLICY_ROOT", root.to_str().unwrap())]);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("run with sudo"), "{}", stderr(&out));
+}
