@@ -580,11 +580,10 @@ dependencies = [
 
 [[package]]
 name = "lct-common"
-version = "4.0.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "chrono",
- "libc",
  "serde",
  "serde_json",
  "toml 1.1.2+spec-1.1.0",
@@ -603,9 +602,7 @@ dependencies = [
  "anyhow",
  "browser-gate",
  "dialoguer",
- "serde",
- "serde_json",
- "toml 1.1.2+spec-1.1.0",
+ "lct-common",
 ]
 
 [[package]]
@@ -800,7 +797,6 @@ version = "1.0.150"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
 dependencies = [
- "indexmap",
  "itoa",
  "memchr",
  "serde",

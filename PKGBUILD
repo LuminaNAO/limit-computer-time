@@ -7,9 +7,6 @@ arch=(x86_64)
 url="https://codeberg.org/LuminaNAO/limit-computer-time"
 license=(AGPL3)
 depends=(gtk3 gtk-layer-shell qt6-tools)
-optdepends+=(
-    "zenity: friendly popup when a paused browser is clicked"
-)
 makedepends=(rust)
 optdepends=(
     "pipewire: alarm sound playback via pw-play"
@@ -17,18 +14,19 @@ optdepends=(
     "libcanberra: alarm sound fallback via canberra-gtk-play"
     "espeak-ng: spoken time-remaining alerts"
     "speech-dispatcher: spoken alerts fallback via spd-say"
+    "zenity: notice shown when a paused browser is clicked"
 )
 source=(git+https://codeberg.org/LuminaNAO/limit-computer-time.git#tag="v${pkgver}")
 sha256sums=(SKIP)
 
 build() {
     cd "${srcdir}/${pkgname}"
-    cargo build --release 
+    cargo build --release
 }
 
 check() {
     cd "${srcdir}/${pkgname}"
-    cargo test --release 
+    cargo test --release
 }
 
 package() {

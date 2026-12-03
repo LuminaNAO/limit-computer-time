@@ -1,300 +1,172 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use dialoguer::{Confirm, FuzzySelect, Input, Select};
-use serde::{Deserialize, Serialize};
 
-const CONFIG_DIR: &str = "lct";
-const CONFIG_FILE: &str = "config.toml";
-const BREAK_REQUEST_FILE: &str = "break-request.json";
+use lct_common::config::{parse_hhmm, BrowserConfig, Config, MAX_DAILY_MINUTES};
+use lct_common::desktop::{find_binary, lock_screen, play_alarm, speak, which};
+use lct_common::paths::Paths;
+use lct_common::state::{format_hms, state_is_stale, BreakRequest, State};
+
 const SERVICE_NAME: &str = "lct.service";
 const OVERLAY_DESKTOP_FILE: &str = "lct-overlay.desktop";
-const OVERLAY_PID_FILE: &str = "overlay.pid";
 const PLASMA_DESKTOP_SHELL_PACKAGE: &str = "org.kde.plasma.desktop";
 const LEGACY_LCT_LOCKSCREEN_PACKAGE: &str = "org.lct.lockscreen.desktop";
 const QML_XHR_ENV_FILE: &str = "lct.conf";
-const MAX_DAILY_MINUTES: u64 = 24 * 60;
-/// The daemon rewrites state.json every second; a file older than this means
-/// the daemon is not running and the countdown shown in it is stale.
-const STATE_STALE_SECONDS: u64 = 10;
-/// Bump when the on-disk config layout changes in a way that needs migration.
-const CONFIG_VERSION: u32 = 1;
 
-// Field-level serde defaults keep configs written by older versions loading
-// cleanly (missing keys fall back), while unknown keys from newer versions are
-// ignored. Keep these in sync with the daemon's defaults.
-fn default_config_version() -> u32 {
-    CONFIG_VERSION
-}
-fn default_daily_hours() -> u64 {
-    5
-}
-fn default_reset_mode() -> String {
-    "midnight".to_string()
-}
-fn default_true() -> bool {
-    true
-}
-fn default_overlay_position() -> String {
-    "bottom-right".to_string()
-}
-fn default_grace_seconds() -> u64 {
-    5
-}
-fn default_min_grace_seconds() -> u64 {
-    2
-}
-fn default_recovery_seconds() -> u64 {
-    60
-}
-fn default_max_stint_minutes() -> u64 {
-    120
-}
-fn default_min_break_minutes() -> u64 {
-    60
-}
-fn default_browser_names() -> Vec<String> {
-    vec!["firefox".to_string(), "chromium".to_string()]
-}
-fn default_browser_lock_min_minutes() -> u64 {
-    5
+const USAGE: &str = "\
+limit-computer-time-tui: configure Limit Computer Time
+
+  limit-computer-time-tui                     open the menu
+  limit-computer-time-tui --version";
+
+static PATHS: OnceLock<Paths> = OnceLock::new();
+
+fn paths() -> &'static Paths {
+    PATHS.get().expect("paths are set at start-up")
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct Config {
-    #[serde(default = "default_config_version")]
-    version: u32,
-    #[serde(default)]
-    time: TimeConfig,
-    #[serde(default)]
-    reset: ResetConfig,
-    #[serde(default)]
-    overlay: OverlayConfig,
-    #[serde(default)]
-    audio: AudioConfig,
-    #[serde(default)]
-    lock: LockConfig,
-    #[serde(default)]
-    stint: StintConfig,
-    #[serde(default)]
-    browsers: BrowserConfig,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cmd {
+    Menu,
+    Help,
+    Version,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            version: CONFIG_VERSION,
-            time: TimeConfig::default(),
-            reset: ResetConfig::default(),
-            overlay: OverlayConfig::default(),
-            audio: AudioConfig::default(),
-            lock: LockConfig::default(),
-            stint: StintConfig::default(),
-            browsers: BrowserConfig::default(),
+#[derive(Debug, PartialEq, Eq)]
+struct Cli {
+    command: Cmd,
+}
+
+fn parse_cli(args: &[String]) -> Result<Cli> {
+    let mut cli = Cli { command: Cmd::Menu };
+    let set_command = |cli: &mut Cli, command: Cmd| -> Result<()> {
+        if cli.command != Cmd::Menu {
+            bail!("give only one command (see --help)");
+        }
+        cli.command = command;
+        Ok(())
+    };
+
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => set_command(&mut cli, Cmd::Help)?,
+            "-V" | "--version" => set_command(&mut cli, Cmd::Version)?,
+            other => bail!("unknown argument: {other} (see --help)"),
         }
     }
+    Ok(cli)
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct TimeConfig {
-    #[serde(default = "default_daily_hours")]
-    daily_hours: u64,
-    #[serde(default)]
-    daily_minutes: u64,
-    /// Optional earliest-start gate in "HH:MM" (local). Before this time the
-    /// machine is treated as break-time.
-    #[serde(default)]
-    earliest_start: Option<String>,
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = run(&args) {
+        eprintln!("Error: {e:#}");
+        std::process::exit(1);
+    }
 }
 
-impl Default for TimeConfig {
-    fn default() -> Self {
-        Self {
-            daily_hours: 5,
-            daily_minutes: 0,
-            earliest_start: None,
+fn run(args: &[String]) -> Result<()> {
+    let cli = parse_cli(args)?;
+    match cli.command {
+        Cmd::Help => {
+            println!("{USAGE}");
+            return Ok(());
         }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct ResetConfig {
-    #[serde(default = "default_reset_mode")]
-    mode: String,
-}
-
-impl Default for ResetConfig {
-    fn default() -> Self {
-        Self {
-            mode: "midnight".to_string(),
+        Cmd::Version => {
+            println!("limit-computer-time-tui v{}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
         }
+        Cmd::Menu => {}
     }
+
+    let _ = PATHS.set(Paths::new()?);
+    menu()?;
+    Ok(())
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct OverlayConfig {
-    #[serde(default = "default_true")]
-    enabled: bool,
-    #[serde(default = "default_overlay_position")]
-    position: String,
-}
+type Action = fn(&mut Config) -> Result<()>;
 
-impl Default for OverlayConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            position: "bottom-right".to_string(),
+/// The menu, in display order. Labels and handlers live side by side so they
+/// cannot drift apart.
+const MENU: &[(&str, Action)] = &[
+    ("Have a break now", |_| have_break_now()),
+    ("Set daily time budget", set_daily_budget),
+    ("Set earliest start time", set_earliest_start),
+    ("Set overlay position", set_overlay_position),
+    ("Enable/disable overlay", toggle_overlay),
+    ("Enable/disable audio cues", toggle_audio),
+    ("Test time alert now", |_| test_time_alert()),
+    ("Test alarm now", |_| test_alarm()),
+    ("Test lock now", |_| test_lock()),
+    ("Install/update lock screen timer", |_| install_lock_screen_timer()),
+    ("Remove lock screen timer", |_| remove_lock_screen_timer()),
+    ("Set expired unlock grace period", set_grace_period),
+    ("Enable/disable declining grace", toggle_declining_grace),
+    ("Set declining grace limits", set_declining_grace_limits),
+    ("Enable/disable maximum stint mode", toggle_stint),
+    ("Set maximum stint and minimum break", set_stint_limits),
+    ("Enable/disable autostart service", |_| toggle_autostart()),
+    ("Start service now", |_| start_service()),
+    ("Stop service now", |_| stop_service()),
+    ("Pause browsers now", pause_browsers_now),
+    ("Pause browsers for N minutes", pause_browsers_for),
+    ("Enable browsers now", enable_browsers_now),
+    ("Enable/disable browser lock", toggle_browser_lock),
+    ("Set browser lock behaviour", set_browser_behaviour),
+    ("Set browser list", set_browser_list),
+];
+
+fn menu() -> Result<()> {
+    println!(
+        "Limit Computer Time v{} - Configuration",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("==================================\n");
+
+    check_dependencies();
+
+    let labels: Vec<&str> = MENU
+        .iter()
+        .map(|(label, _)| *label)
+        .chain(["Exit"])
+        .collect();
+    let mut position = 0usize;
+    loop {
+        let mut cfg = load_config();
+        print_current_settings(&cfg);
+
+        let selection = FuzzySelect::new()
+            .with_prompt("Choose an option")
+            .items(&labels)
+            .default(position)
+            .vim_mode(true)
+            .interact()?;
+        position = selection;
+
+        let Some((_, action)) = MENU.get(selection) else {
+            println!("Goodbye!");
+            return Ok(());
+        };
+        // One failed action reports and returns to the menu.
+        if let Err(e) = action(&mut cfg) {
+            println!("Error: {e:#}");
         }
+        println!();
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct AudioConfig {
-    #[serde(default = "default_true")]
-    enabled: bool,
+fn load_config() -> Config {
+    Config::load(&paths().config)
 }
 
-impl Default for AudioConfig {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct LockConfig {
-    #[serde(default = "default_grace_seconds")]
-    grace_seconds: u64,
-    #[serde(default)]
-    decline_enabled: bool,
-    #[serde(default = "default_min_grace_seconds")]
-    min_grace_seconds: u64,
-    #[serde(default = "default_recovery_seconds")]
-    recovery_seconds: u64,
-}
-
-impl Default for LockConfig {
-    fn default() -> Self {
-        Self {
-            grace_seconds: 5,
-            decline_enabled: false,
-            min_grace_seconds: 2,
-            recovery_seconds: 60,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct StintConfig {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default = "default_max_stint_minutes")]
-    max_stint_minutes: u64,
-    #[serde(default = "default_min_break_minutes")]
-    min_break_minutes: u64,
-}
-
-impl Default for StintConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            max_stint_minutes: 120,
-            min_break_minutes: 60,
-        }
-    }
-}
-
-/// Browser pause/resume gate (browser-gate). `mode` decides what happens when
-/// the daily timer expires and when the machine starts:
-///   "off"             browsers always paused at login (parent sets the budget)
-///   "on_expiry"       pause browsers when time runs out, resume on reset
-///   "disabled"        gate never touches browsers automatically
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct BrowserConfig {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default = "default_browser_mode")]
-    mode: String,
-    #[serde(default = "default_browser_names")]
-    names: Vec<String>,
-    /// Auto-resume the gate this many minutes after expiry. 0 = stay paused.
-    #[serde(default)]
-    relock_temp_minutes: u64,
-    /// Pause browsers immediately when a break begins.
-    #[serde(default = "default_true")]
-    pause_on_break: bool,
-    /// Minutes after the fix above for the TUI's quick "pause for N minutes".
-    #[serde(default = "default_browser_lock_min_minutes")]
-    quick_minutes: u64,
-}
-
-fn default_browser_mode() -> String {
-    "off".to_string()
-}
-
-impl Default for BrowserConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            mode: "off".to_string(),
-            names: vec!["firefox".to_string(), "chromium".to_string()],
-            relock_temp_minutes: 0,
-            pause_on_break: true,
-            quick_minutes: 5,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct TimerState {
-    remaining_seconds: u64,
-    #[serde(default)]
-    expired: bool,
-    #[serde(default)]
-    locked: bool,
-    #[serde(default)]
-    grace_remaining_seconds: u64,
-    #[serde(default)]
-    stint_enabled: bool,
-    #[serde(default)]
-    stint_remaining_seconds: u64,
-    #[serde(default)]
-    on_break: bool,
-    #[serde(default)]
-    break_remaining_seconds: u64,
-    #[serde(default)]
-    #[allow(dead_code)]
-    start_remaining_seconds: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct BreakRequest {
-    break_seconds: u64,
-}
-
-fn read_state() -> Option<TimerState> {
-    let contents = fs::read_to_string(state_path()).ok()?;
-    serde_json::from_str(&contents).ok()
-}
-
-fn state_is_stale() -> bool {
-    match fs::metadata(state_path()).and_then(|meta| meta.modified()) {
-        Ok(modified) => modified
-            .elapsed()
-            .map(|age| age.as_secs() > STATE_STALE_SECONDS)
-            .unwrap_or(false),
-        Err(_) => true,
-    }
-}
-
-fn format_time(total_seconds: u64) -> String {
-    let h = total_seconds / 3600;
-    let m = (total_seconds % 3600) / 60;
-    let s = total_seconds % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+fn save_config(cfg: &Config) -> Result<()> {
+    cfg.save(&paths().config)
 }
 
 fn format_minutes(total_minutes: u64) -> String {
@@ -319,104 +191,14 @@ fn format_seconds(total_seconds: u64) -> String {
     }
 }
 
-fn main() -> Result<()> {
-    println!(
-        "Limit Computer Time v{} - Configuration",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!("==================================\n");
-
-    check_dependencies();
-
-    let mut menu_position = 0usize;
-    loop {
-        let mut cfg = load_config();
-        print_current_settings(&cfg);
-
-        let options = vec![
-            "Have a break now",
-            "Set daily time budget",
-            "Set earliest start time",
-            "Set overlay position",
-            "Enable/disable overlay",
-            "Enable/disable audio cues",
-            "Test time alert now",
-            "Test alarm now",
-            "Test lock now",
-            "Install/update lock screen timer",
-            "Remove lock screen timer",
-            "Set expired unlock grace period",
-            "Enable/disable declining grace",
-            "Set declining grace limits",
-            "Enable/disable maximum stint mode",
-            "Set maximum stint and minimum break",
-            "Enable/disable autostart service",
-            "Start service now",
-            "Stop service now",
-            "Pause browsers now",
-            "Pause browsers for N minutes",
-            "Enable browsers now",
-            "Enable/disable browser lock",
-            "Set browser lock behaviour",
-            "Set browser list",
-            "Exit",
-        ];
-
-        let selection = FuzzySelect::new()
-            .with_prompt("Choose an option")
-            .items(&options)
-            .default(menu_position.min(options.len().saturating_sub(1)))
-            .vim_mode(true)
-            .interact()?;
-        menu_position = selection;
-
-        match selection {
-            0 => have_break_now()?,
-            1 => set_daily_budget(&mut cfg)?,
-            2 => set_earliest_start(&mut cfg)?,
-            3 => set_overlay_position(&mut cfg)?,
-            4 => toggle_overlay(&mut cfg)?,
-            5 => toggle_audio(&mut cfg)?,
-            6 => test_time_alert()?,
-            7 => test_alarm()?,
-            8 => test_lock()?,
-            9 => install_lock_screen_timer()?,
-            10 => remove_lock_screen_timer()?,
-            11 => set_grace_period(&mut cfg)?,
-            12 => toggle_declining_grace(&mut cfg)?,
-            13 => set_declining_grace_limits(&mut cfg)?,
-            14 => toggle_stint(&mut cfg)?,
-            15 => set_stint_limits(&mut cfg)?,
-            16 => toggle_autostart()?,
-            17 => start_service()?,
-            18 => stop_service()?,
-            19 => pause_browsers_now(&mut cfg)?,
-            20 => pause_browsers_for(&mut cfg)?,
-            21 => enable_browsers_now(&mut cfg)?,
-            22 => toggle_browser_lock(&mut cfg)?,
-            23 => set_browser_behaviour(&mut cfg)?,
-            24 => set_browser_list(&mut cfg)?,
-            25 => {
-                println!("Goodbye!");
-                break;
-            }
-            _ => {}
-        }
-
-        println!();
-    }
-
-    Ok(())
-}
-
 fn print_current_settings(cfg: &Config) {
     println!("Current settings (LCT v{}):", env!("CARGO_PKG_VERSION"));
     println!(
         "  Daily budget: {}h {}m",
         cfg.time.daily_hours, cfg.time.daily_minutes
     );
-    match read_state() {
-        Some(_) if state_is_stale() => {
+    match State::load(&paths().state) {
+        Some(_) if state_is_stale(&paths().state) => {
             println!("  Remaining today: daemon not running (state file is stale)")
         }
         Some(state) => {
@@ -424,7 +206,7 @@ fn print_current_settings(cfg: &Config) {
                 if state.grace_remaining_seconds > 0 {
                     format!(
                         " (expired, relock in {})",
-                        format_time(state.grace_remaining_seconds)
+                        format_hms(state.grace_remaining_seconds)
                     )
                 } else {
                     " (expired)".to_string()
@@ -438,18 +220,18 @@ fn print_current_settings(cfg: &Config) {
             };
             println!(
                 "  Remaining today: {}{}",
-                format_time(state.remaining_seconds),
+                format_hms(state.remaining_seconds),
                 status
             );
             if state.on_break {
                 println!(
                     "  Time until break finishes: {}",
-                    format_time(state.break_remaining_seconds)
+                    format_hms(state.break_remaining_seconds)
                 );
             } else if state.stint_enabled {
                 println!(
                     "  Time until next break: {}",
-                    format_time(state.stint_remaining_seconds)
+                    format_hms(state.stint_remaining_seconds)
                 );
             }
         }
@@ -542,13 +324,7 @@ fn browser_mode_label(mode: &str) -> &'static str {
 fn gate_status(cfg: &BrowserConfig) -> browser_gate::GateStatus {
     match browser_gate::Gate::new() {
         Ok(gate) => gate.status(&cfg.names),
-        Err(_) => browser_gate::GateStatus {
-            state: browser_gate::GateState::Unknown,
-            blocked: Vec::new(),
-            installed: Vec::new(),
-            minutes_left: None,
-            wake_at: None,
-        },
+        Err(_) => browser_gate::GateStatus::unknown(),
     }
 }
 
@@ -649,7 +425,7 @@ fn set_browser_behaviour(cfg: &mut Config) -> Result<()> {
     };
     let idx = Select::new()
         .with_prompt("Choose behaviour")
-        .items(&["off (pause at login)", "on_expiry", "disabled"])
+        .items(["off (pause at login)", "on_expiry", "disabled"])
         .default(current)
         .interact()?;
     cfg.browsers.mode = match idx {
@@ -743,6 +519,12 @@ fn browser_lock_service_path() -> PathBuf {
 fn install_browser_lock_unit(cfg: &Config) -> Result<()> {
     fs::create_dir_all(systemd_user_dir()).context("Failed to create systemd user directory")?;
     let bin = browser_bin();
+    // systemd only accepts an absolute path here; a bare name is found via PATH.
+    let condition = if Path::new(&bin).is_absolute() {
+        format!("ConditionPathExists={bin}\n")
+    } else {
+        String::new()
+    };
     let names = cfg
         .browsers
         .names
@@ -754,8 +536,7 @@ fn install_browser_lock_unit(cfg: &Config) -> Result<()> {
     let service_content = format!(
         r#"[Unit]
 Description=Pause browsers at login (browser-gate)
-ConditionPathExists={bin}
-Before=graphical-session.target plasma-workspace.target plasma-workspace-wayland.target
+{condition}Before=graphical-session.target plasma-workspace.target plasma-workspace-wayland.target
 
 [Service]
 Type=oneshot
@@ -799,12 +580,15 @@ fn have_break_now() -> Result<()> {
         })
         .interact_text()?;
 
-    write_break_request(minutes.saturating_mul(60))?;
+    BreakRequest {
+        break_seconds: minutes.saturating_mul(60),
+    }
+    .write(&paths().break_request)?;
     println!(
         "Requested a {} break. The daemon will lock the screen when it consumes the request.",
         format_minutes(minutes)
     );
-    if read_state().is_none() || state_is_stale() {
+    if state_is_stale(&paths().state) {
         println!(
             "Note: the daemon does not appear to be running; start the service if the break does not begin."
         );
@@ -873,23 +657,7 @@ fn set_earliest_start(cfg: &mut Config) -> Result<()> {
                     .clone()
                     .unwrap_or_else(|| "08:00".to_string()),
             )
-            .validate_with(|value: &String| -> Result<(), &str> {
-                let parts: Vec<&str> = value.split(':').collect();
-                if parts.len() != 2 {
-                    return Err("format must be HH:MM");
-                }
-                let h: u64 = match parts[0].parse() {
-                    Ok(v) if v <= 23 => v,
-                    _ => return Err("hours must be 0-23"),
-                };
-                let m: u64 = match parts[1].parse() {
-                    Ok(v) if v <= 59 => v,
-                    _ => return Err("minutes must be 0-59"),
-                };
-                let _ = h;
-                let _ = m;
-                Ok(())
-            })
+            .validate_with(|value: &String| parse_hhmm(value).map(|_| ()))
             .interact_text()?;
 
         cfg.time.earliest_start = Some(time);
@@ -948,9 +716,7 @@ fn toggle_audio(cfg: &mut Config) -> Result<()> {
 
 fn test_time_alert() -> Result<()> {
     println!("Testing time alert...");
-    if run_audio_command("espeak-ng", &["Limit Computer Time audio test"])
-        || run_audio_command("spd-say", &["Limit Computer Time audio test"])
-    {
+    if speak("Limit Computer Time audio test") {
         println!("Time alert command started.");
     } else {
         println!("Time alert failed. Install espeak-ng or speech-dispatcher.");
@@ -961,7 +727,7 @@ fn test_time_alert() -> Result<()> {
 
 fn test_alarm() -> Result<()> {
     println!("Testing alarm...");
-    if test_alarm_sound() {
+    if play_alarm() {
         println!("Alarm test command started.");
     } else {
         println!("Alarm test failed. Install pipewire-utils, pulseaudio-utils, or libcanberra.");
@@ -971,7 +737,7 @@ fn test_alarm() -> Result<()> {
 }
 
 fn test_lock() -> Result<()> {
-    if lock_screen_now() {
+    if lock_screen() {
         println!("Lock command sent.");
     } else {
         println!("Lock command failed. Tried qdbus6, qdbus, and loginctl.");
@@ -1054,7 +820,7 @@ fn remove_lock_screen_timer() -> Result<()> {
 }
 
 fn qml_xhr_env_dir() -> PathBuf {
-    home_dir().join(".config").join("environment.d")
+    paths().home.join(".config").join("environment.d")
 }
 
 fn qml_xhr_env_path() -> PathBuf {
@@ -1126,28 +892,6 @@ fn check_dependencies() {
     println!();
 }
 
-fn which(program: &str) -> Option<PathBuf> {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {program}"))
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .and_then(|out| {
-            if out.status.success() {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if path.is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(path))
-                }
-            } else {
-                None
-            }
-        })
-}
-
 fn shared_lib_available(name: &str) -> bool {
     if let Ok(output) = Command::new("ldconfig").arg("-p").output() {
         if output.status.success()
@@ -1166,62 +910,6 @@ fn shared_lib_available(name: &str) -> bool {
     }
 
     false
-}
-
-fn run_audio_command(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-}
-
-fn test_alarm_sound() -> bool {
-    play_sound_file("/usr/share/sounds/ocean/stereo/alarm-clock-elapsed.oga")
-        || play_sound_file("/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga")
-        || play_sound_file("/usr/share/sounds/freedesktop/stereo/dialog-warning.oga")
-        || run_audio_command("canberra-gtk-play", &["-i", "alarm-clock-elapsed"])
-        || run_audio_command("canberra-gtk-play", &["-i", "dialog-warning"])
-        || run_audio_command("canberra-gtk-play", &["-i", "bell"])
-}
-
-fn play_sound_file(path: &str) -> bool {
-    if !Path::new(path).exists() {
-        return false;
-    }
-
-    run_audio_command("pw-play", &[path]) || run_audio_command("paplay", &[path])
-}
-
-fn lock_screen_now() -> bool {
-    for program in ["qdbus6", "qdbus"] {
-        if Command::new(program)
-            .args([
-                "org.freedesktop.ScreenSaver",
-                "/ScreenSaver",
-                "org.freedesktop.ScreenSaver.Lock",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-
-    Command::new("loginctl")
-        .arg("lock-session")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
 }
 
 fn set_grace_period(cfg: &mut Config) -> Result<()> {
@@ -1396,37 +1084,12 @@ fn toggle_autostart() -> Result<()> {
     Ok(())
 }
 
-fn config_dir() -> PathBuf {
-    home_dir().join(".config").join(CONFIG_DIR)
-}
-
-fn config_path() -> PathBuf {
-    config_dir().join(CONFIG_FILE)
-}
-
-fn load_config() -> Config {
-    match fs::read_to_string(config_path()) {
-        Ok(content) => toml::from_str::<Config>(&content).unwrap_or_else(|e| {
-            eprintln!("Warning: failed to parse config: {e}. Using defaults.");
-            Config::default()
-        }),
-        Err(_) => Config::default(),
-    }
-}
-
-fn save_config(cfg: &Config) -> Result<()> {
-    fs::create_dir_all(config_dir()).context("Failed to create config directory")?;
-    let content = toml::to_string_pretty(cfg).context("Failed to serialize config")?;
-    fs::write(config_path(), content).context("Failed to write config file")?;
-    Ok(())
-}
-
 fn systemd_user_dir() -> PathBuf {
-    home_dir().join(".config").join("systemd").join("user")
+    paths().home.join(".config").join("systemd").join("user")
 }
 
 fn autostart_dir() -> PathBuf {
-    home_dir().join(".config").join("autostart")
+    paths().home.join(".config").join("autostart")
 }
 
 fn service_path() -> PathBuf {
@@ -1437,31 +1100,8 @@ fn overlay_desktop_path() -> PathBuf {
     autostart_dir().join(OVERLAY_DESKTOP_FILE)
 }
 
-fn state_path() -> PathBuf {
-    config_dir().join("state.json")
-}
-
-fn break_request_path() -> PathBuf {
-    config_dir().join(BREAK_REQUEST_FILE)
-}
-
-fn write_break_request(break_seconds: u64) -> Result<()> {
-    fs::create_dir_all(config_dir()).context("Failed to create config directory")?;
-    let request = BreakRequest { break_seconds };
-    let content =
-        serde_json::to_string_pretty(&request).context("Failed to serialize break request")?;
-    let path = break_request_path();
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, content).context("Failed to write break request")?;
-    fs::rename(tmp, path).context("Failed to replace break request")
-}
-
-fn overlay_pid_path() -> PathBuf {
-    config_dir().join(OVERLAY_PID_FILE)
-}
-
 fn plasma_user_shells_dir() -> PathBuf {
-    home_dir()
+    paths().home
         .join(".local")
         .join("share")
         .join("plasma")
@@ -1473,7 +1113,7 @@ fn lockscreen_shell_override_dir() -> PathBuf {
 }
 
 fn legacy_lockscreen_package_dir() -> PathBuf {
-    home_dir()
+    paths().home
         .join(".local")
         .join("share")
         .join("plasma")
@@ -1536,7 +1176,7 @@ fn copy_dir_all(source: &Path, target: &Path) -> Result<()> {
 }
 
 fn write_lct_timer_qml(lockscreen_dir: &Path) -> Result<()> {
-    let state_url = path_to_file_url(&state_path());
+    let state_url = path_to_file_url(&paths().state);
     let qml = format!(
         r#"/*
     SPDX-FileCopyrightText: 2026 Limit Computer Time contributors
@@ -1861,19 +1501,6 @@ fn run_systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn find_binary(name: &str) -> String {
-    if let Ok(current) = std::env::current_exe() {
-        if let Some(dir) = current.parent() {
-            let sibling = dir.join(name);
-            if sibling.exists() {
-                return sibling.to_string_lossy().into_owned();
-            }
-        }
-    }
-
-    name.to_string()
-}
-
 fn sync_overlay_autostart(cfg: &Config) -> Result<()> {
     if !service_path().exists() {
         return Ok(());
@@ -1893,7 +1520,7 @@ fn install_overlay_autostart(cfg: &Config) -> Result<()> {
     let exec = [
         quote_desktop_arg(&bin),
         "--state-file".to_string(),
-        quote_desktop_arg(&state_path().to_string_lossy()),
+        quote_desktop_arg(&paths().state.to_string_lossy()),
         "--position".to_string(),
         quote_desktop_arg(&cfg.overlay.position),
     ]
@@ -1934,7 +1561,7 @@ Start it from a Plasma terminal now, or log out and back in to let Plasma start 
     let bin = find_binary("timer-overlay");
     let child = Command::new(&bin)
         .arg("--state-file")
-        .arg(state_path())
+        .arg(&paths().state)
         .arg("--position")
         .arg(&cfg.overlay.position)
         .stdin(Stdio::null())
@@ -1943,15 +1570,15 @@ Start it from a Plasma terminal now, or log out and back in to let Plasma start 
         .spawn()
         .with_context(|| format!("Failed to start timer-overlay now ({bin})"))?;
 
-    fs::create_dir_all(config_dir()).context("Failed to create config directory")?;
-    fs::write(overlay_pid_path(), child.id().to_string()).context("Failed to write overlay PID")?;
+    fs::create_dir_all(&paths().config_dir).context("Failed to create config directory")?;
+    fs::write(&paths().overlay_pid, child.id().to_string()).context("Failed to write overlay PID")?;
     println!("Overlay started in the current Wayland session.");
     Ok(())
 }
 
 fn stop_overlay_now() -> Result<()> {
-    let path = overlay_pid_path();
-    if let Ok(pid) = fs::read_to_string(&path)
+    let path = &paths().overlay_pid;
+    if let Ok(pid) = fs::read_to_string(path)
         .unwrap_or_default()
         .trim()
         .parse::<u32>()
@@ -2007,13 +1634,6 @@ fn quote_desktop_arg(arg: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2027,10 +1647,10 @@ mod tests {
         cfg.browsers.relock_temp_minutes = 15;
         cfg.browsers.pause_on_break = false;
 
-        let written = toml::to_string_pretty(&cfg).expect("serialize");
+        let written = cfg.to_toml().expect("serialize");
         assert!(written.contains("[browsers]"), "section missing:\n{written}");
 
-        let parsed: Config = toml::from_str(&written).expect("parse");
+        let parsed = Config::from_toml(&written).expect("parse");
         assert!(parsed.browsers.enabled);
         assert_eq!(parsed.browsers.mode, "on_expiry");
         assert_eq!(parsed.browsers.names.len(), 2);
@@ -2052,7 +1672,7 @@ grace_seconds = 30
 enabled = true
 max_stint_minutes = 60
 "#;
-        let cfg: Config = toml::from_str(legacy).expect("legacy config must load");
+        let cfg = Config::from_toml(legacy).expect("legacy config must load");
         assert_eq!(cfg.time.daily_hours, 2);
         assert_eq!(cfg.lock.grace_seconds, 30);
         assert!(cfg.stint.enabled);
@@ -2073,8 +1693,43 @@ mode = "off"
 names = ["firefox"]
 some_future_key = 42
 "#;
-        let cfg: Config = toml::from_str(newer).expect("forward-compatible");
+        let cfg = Config::from_toml(newer).expect("forward-compatible");
         assert!(cfg.browsers.enabled);
         assert_eq!(cfg.browsers.names, vec!["firefox".to_string()]);
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn no_arguments_opens_the_menu() {
+        let cli = parse_cli(&[]).unwrap();
+        assert_eq!(cli.command, Cmd::Menu);
+    }
+
+    #[test]
+    fn bad_command_lines_are_rejected() {
+        assert!(parse_cli(&args(&["--bogus"])).is_err());
+        assert!(parse_cli(&args(&["--help", "--version"])).is_err());
+    }
+
+    #[test]
+    fn every_command_parses() {
+        for (flag, cmd) in [
+            ("--help", Cmd::Help),
+            ("--version", Cmd::Version),
+        ] {
+            assert_eq!(parse_cli(&args(&[flag])).unwrap().command, cmd);
+        }
+    }
+
+    #[test]
+    fn menu_labels_are_unique() {
+        let mut labels: Vec<&str> = MENU.iter().map(|(label, _)| *label).collect();
+        let count = labels.len();
+        labels.sort();
+        labels.dedup();
+        assert_eq!(labels.len(), count);
     }
 }

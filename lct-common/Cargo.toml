@@ -1,16 +1,14 @@
 [package]
 name = "lct-common"
-version = "4.0.0"
+version = "3.0.0"
 edition = "2021"
-description = "Config, state, password and policy logic shared by the Limit Computer Time binaries"
+description = "Config, state and desktop helpers shared by the Limit Computer Time binaries"
 license = "AGPL-3.0-or-later"
 repository = "https://codeberg.org/LuminaNAO/limit-computer-time"
 
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-libc = "0.2"
 serde = { version = "1", features = ["derive"] }
-# preserve_order keeps the key order of browser policy files we merge into.
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = "1"
 toml = "1"

@@ -158,3 +158,4 @@ fn print_status(gate: &Gate, names: &[String]) {
     println!("  launchers  : {}", gate.paths.apps.display());
     println!("  log        : {}", gate.paths.log.display());
 }
+

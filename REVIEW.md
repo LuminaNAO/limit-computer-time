@@ -26,6 +26,8 @@ a no-behaviour-change cleanup. The fix column says what was done on
 | B9 | TUI | `browser-gate-lock.service` always writes `ConditionPathExists={bin}`. When no sibling binary is found, `bin` is the bare name `browser-gate`, systemd rejects the non-absolute path and the unit never runs. | Only emitted for an absolute path. |
 | B10 | PKGBUILD | `optdepends+=(zenity …)` comes before `optdepends=(…)`, which overwrites it, so zenity is never listed. | One `optdepends` array. |
 | B11 | browser-gate | `--browser` with no value is silently ignored. | Usage error. |
+| B12 | TUI | Any failing menu action (for example "Pause browsers now" with no browser installed, or a systemctl error) ends the whole TUI with an error. | The error is printed and the menu comes back. |
+| B13 | TUI | Every command-line argument is silently ignored, so a typo such as `--hepl` opens the menu. | Unknown arguments are an error; `--help` and `--version` added. |
 
 ## Dead code, duplication, over-engineering
 
