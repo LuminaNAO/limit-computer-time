@@ -1,27 +1,50 @@
 use std::process::exit;
 
-use anyhow::Result;
-use browser_gate::{names_or_default, resolve_bin, Gate};
+use anyhow::{bail, Result};
+use browser_gate::Gate;
+use lct_common::config::Config;
+use lct_common::desktop::find_binary;
+use lct_common::paths::Paths;
 
-fn usage() -> &'static str {
-    "browser-gate — pause/resume browsers for a restricted account\n\n\
-     browser-gate status             show current state\n\
-     browser-gate off                pause until resumed\n\
-     browser-gate off 45             pause for 45 minutes, auto-resume\n\
-     browser-gate off --keep         pause but leave open browsers running\n\
-     browser-gate on                 resume\n\
-     browser-gate toggle             flip the other way\n\
-     browser-gate test               preview the popup shown on click\n\n\
-     Accepted aliases: disable|deny / enable|allow\n\
-     Browser list: --browser NAME (repeatable), default firefox chromium"
-}
+const USAGE: &str = "\
+browser-gate: pause/resume browsers for a restricted account
+
+  browser-gate status             show current state
+  browser-gate off                pause until resumed
+  browser-gate off 45             pause for 45 minutes, then resume
+  browser-gate off --keep         pause but leave open browsers running
+  browser-gate on                 resume
+  browser-gate toggle             pause if running, resume if paused
+  browser-gate test               preview the notice shown on click
+
+Aliases: disable|deny = off, enable|allow = on
+--browser NAME (repeatable) picks browsers; default is [browsers].names
+from ~/.config/lct/config.toml, or firefox chromium.";
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(e) = run(&argv) {
-        eprintln!("browser-gate: {e}");
-        exit(1);
+    match run(&argv) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("browser-gate: {e}");
+            exit(if e.is::<UsageError>() { 2 } else { 1 });
+        }
     }
+}
+
+#[derive(Debug)]
+struct UsageError(String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (try: browser-gate --help)", self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+fn usage_error(msg: impl Into<String>) -> anyhow::Error {
+    UsageError(msg.into()).into()
 }
 
 fn run(argv: &[String]) -> Result<()> {
@@ -31,106 +54,107 @@ fn run(argv: &[String]) -> Result<()> {
     let mut browsers: Vec<String> = Vec::new();
     let mut rest: Vec<String> = Vec::new();
 
-    let mut iter = argv.iter().peekable();
+    let mut iter = argv.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--keep" | "-k" => keep = true,
-            "--browser" => {
-                if let Some(v) = iter.next() {
-                    browsers.push(v.clone());
-                }
-            }
+            "--browser" => match iter.next() {
+                Some(v) => browsers.push(v.clone()),
+                None => return Err(usage_error("--browser needs a name")),
+            },
             "-h" | "--help" | "help" => {
-                println!("{}", usage());
+                println!("{USAGE}");
                 return Ok(());
             }
             a if cmd.is_none() && !a.starts_with('-') => cmd = Some(a.to_string()),
-            a if cmd.as_deref() == Some("off") && a.chars().all(|c| c.is_ascii_digit()) => {
-                minutes = Some(a.parse()?);
+            a if matches!(cmd.as_deref(), Some("off" | "disable" | "deny"))
+                && minutes.is_none()
+                && !a.is_empty()
+                && a.chars().all(|c| c.is_ascii_digit()) =>
+            {
+                minutes = Some(a.parse().map_err(|_| usage_error("minutes out of range"))?);
             }
             a => rest.push(a.to_string()),
         }
     }
 
     let cmd = cmd.unwrap_or_else(|| "status".to_string());
-    let names = names_or_default(if browsers.is_empty() { None } else { Some(browsers) });
-    let bin = resolve_bin();
+    let names = if browsers.is_empty() {
+        configured_browsers()
+    } else {
+        browsers
+    };
+    let bin = find_binary("browser-gate");
     let gate = Gate::new()?;
 
     match cmd.as_str() {
-        "status" => {
-            let s = gate.status(&names);
-            println!("browser-gate status");
-            println!("  state      : {}", s.state.as_str());
-            println!(
-                "  blocked    : {}",
-                if s.blocked.is_empty() {
-                    "none".to_string()
-                } else {
-                    s.blocked.join(" ")
-                }
-            );
-            println!(
-                "  browsers   : {}",
-                if s.installed.is_empty() {
-                    "none installed".to_string()
-                } else {
-                    s.installed.join(" ")
-                }
-            );
-            if s.is_locked() {
-                match (&s.minutes_left, &s.wake_at) {
-                    (Some(m), Some(w)) => println!("  auto-wake  : in {m} min (at {w})"),
-                    _ => println!("  auto-wake  : never (until 'browser-gate on')"),
-                }
-            }
-            println!("  launcher   : {}", gate.paths.apps.display());
-            println!("  log        : {}", gate.paths.log.display());
-        }
+        "status" => print_status(&gate, &names),
         "off" | "disable" | "deny" => {
-            if !rest.is_empty() {
-                eprintln!("bad argument: {}  (use: off [minutes] [--keep])", rest[0]);
-                exit(2);
+            if let Some(bad) = rest.first() {
+                return Err(usage_error(format!(
+                    "bad argument: {bad} (use: off [minutes] [--keep])"
+                )));
             }
             let s = gate.pause(&names, minutes, keep, &bin)?;
             println!("{}", s.summary());
-            println!("  locked: {}", s.blocked.join(" "));
-            println!("  games and everything else are untouched.");
+            println!("  paused: {}", s.blocked.join(" "));
         }
         "on" | "enable" | "allow" => {
-            let s = gate.resume(&names)?;
-            println!("Browsers ON — all normal.");
-            let _ = s;
+            gate.resume(&names)?;
+            println!("Browsers enabled.");
         }
         "toggle" => {
             let s = gate.toggle(&names, &bin)?;
             println!("{}", s.summary());
         }
-        "restart" => {
-            gate.pause(&names, None, false, &bin)?;
-            gate.resume(&names)?;
-            println!("Browsers restarted — all normal.");
-        }
-        "test" => {
-            gate.clicked("firefox", &[])?;
-        }
+        "test" => gate.clicked("firefox", &[])?,
+        // Internal: run by the guard script with the browser name first.
         "_clicked" => {
-            // Called by the guard: argv[0] of rest is the program name.
-            let which = rest.first().cloned().unwrap_or_default();
-            if which.is_empty() {
-                eprintln!("browser-gate _clicked: missing program name");
-                exit(2);
-            }
-            gate.clicked(&which, &rest[1..])?;
+            let Some((which, args)) = rest.split_first() else {
+                bail!("_clicked: missing browser name");
+            };
+            gate.clicked(which, args)?;
         }
-        "_tick" => {
-            gate.tick(&names, &bin)?;
-        }
-        other => {
-            eprintln!("unknown: {other}  (try: browser-gate --help)");
-            exit(2);
-        }
+        // Internal: run by the detached auto-resume sleeper.
+        "_tick" => gate.tick(&names, &bin)?,
+        other => return Err(usage_error(format!("unknown command: {other}"))),
     }
 
     Ok(())
+}
+
+/// `[browsers].names` from the LCT config, so `browser-gate on` resumes the
+/// same set the TUI and the daemon pause.
+fn configured_browsers() -> Vec<String> {
+    let names = Paths::new()
+        .map(|paths| Config::load(&paths.config).browsers.names)
+        .unwrap_or_default();
+    if names.is_empty() {
+        lct_common::config::default_browser_names()
+    } else {
+        names
+    }
+}
+
+fn print_status(gate: &Gate, names: &[String]) {
+    let s = gate.status(names);
+    let or_none = |list: &[String], none: &str| {
+        if list.is_empty() {
+            none.to_string()
+        } else {
+            list.join(" ")
+        }
+    };
+    println!("browser-gate status");
+    println!("  state      : {}", s.state.as_str());
+    println!("  paused     : {}", or_none(&s.blocked, "none"));
+    println!("  browsers   : {}", or_none(&s.installed, "none installed"));
+    if s.is_locked() {
+        match (&s.minutes_left, &s.wake_at) {
+            (Some(m), Some(w)) => println!("  auto-resume: in {m} min (at {w})"),
+            _ => println!("  auto-resume: never (until 'browser-gate on')"),
+        }
+    }
+    println!("  launchers  : {}", gate.paths.apps.display());
+    println!("  log        : {}", gate.paths.log.display());
 }

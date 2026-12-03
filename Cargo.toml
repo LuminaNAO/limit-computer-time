@@ -5,4 +5,5 @@ members = [
     "timer-overlay",
     "limit-computer-time-tui",
     "browser-gate",
+    "lct-common",
 ]

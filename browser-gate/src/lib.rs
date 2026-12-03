@@ -1,31 +1,29 @@
-//! browser-gate — pause and resume web browsers for a restricted account.
+//! browser-gate: pause and resume web browsers for a restricted account.
 //!
 //! Every browser gets a user-level `.desktop` override in
-//! `~/.local/share/applications/` whose `Exec` points at a tiny guard. Menu
-//! clicks, taskbar pins, desktop icons and Discord links all resolve through
-//! that `Exec`, so they all hit the gate. Because the overrides are *user*
-//! files, package upgrades cannot undo them and no root is needed.
+//! `~/.local/share/applications/` whose `Exec` points at a small guard script.
+//! Menu clicks, taskbar pins, desktop icons and links from other apps all go
+//! through that `Exec`, so they all hit the gate. The overrides are user
+//! files, so package upgrades cannot undo them and no root is needed.
 //!
-//! Locked browsers stay visible (renamed `... (paused)`) and pop a friendly
-//! notice when clicked — better for a child than icons silently vanishing.
+//! Paused browsers stay visible (renamed `... (paused)`) and show a short
+//! notice when clicked, which is kinder to a child than icons vanishing.
 
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use chrono::Local;
+use lct_common::state::unix_now;
 
 pub const MARKER: &str = "# browser-gate: generated override — delete this file to re-enable";
-pub const DEFAULT_BROWSERS: [&str; 2] = ["firefox", "chromium"];
-/// Apps a guard is allowed to reach. Kept explicit so a tampered override
-/// cannot turn the gate into a "launch anything as the user" helper.
+/// The guard only ever launches programs from here, so a tampered override
+/// cannot turn it into a "run anything" helper.
 const LAUNCH_DIR: &str = "/usr/bin";
-
-// ---------------------------------------------------------------- paths -----
 
 #[derive(Debug, Clone)]
 pub struct GatePaths {
@@ -39,38 +37,31 @@ pub struct GatePaths {
 
 impl GatePaths {
     pub fn new() -> Result<Self> {
-        let home = home_dir()?;
-        let config_home = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
-        let data_home = std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local").join("share"));
+        let home = lct_common::paths::home_dir()?;
+        let config_home = xdg_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+        let data_home =
+            xdg_dir("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local").join("share"));
+        Ok(Self::under(&config_home, &data_home, Path::new("/usr/share/applications")))
+    }
 
+    pub fn under(config_home: &Path, data_home: &Path, system_apps: &Path) -> Self {
         let conf = config_home.join("browser-gate");
-        let data = data_home.join("browser-gate");
-
-        Ok(Self {
+        Self {
             state: conf.join("state"),
             until: conf.join("until"),
             log: conf.join("log"),
-            guard: data.join("block"),
+            guard: data_home.join("browser-gate").join("block"),
             apps: data_home.join("applications"),
-            system_apps: PathBuf::from("/usr/share/applications"),
-        })
+            system_apps: system_apps.to_path_buf(),
+        }
     }
 }
 
-fn home_dir() -> Result<PathBuf> {
-    std::env::var_os("HOME")
+fn xdg_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .context("HOME is not set")
 }
-
-// ---------------------------------------------------------------- state -----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateState {
@@ -103,38 +94,45 @@ pub struct GateStatus {
 }
 
 impl GateStatus {
+    pub fn unknown() -> Self {
+        Self {
+            state: GateState::Unknown,
+            blocked: Vec::new(),
+            installed: Vec::new(),
+            minutes_left: None,
+            wake_at: None,
+        }
+    }
+
     pub fn is_locked(&self) -> bool {
         matches!(self.state, GateState::Off | GateState::OffDrift)
     }
+
     pub fn summary(&self) -> String {
         match self.state {
             GateState::On | GateState::OnDrift => "browsers enabled".to_string(),
-            GateState::Off | GateState::OffDrift => match self.minutes_left {
-                Some(m) => format!(
-                    "browsers paused ({} min left{})",
-                    m,
-                    self.wake_at
-                        .as_deref()
-                        .map(|w| format!(", back at {w}"))
-                        .unwrap_or_default()
-                ),
-                None => "browsers paused (until enabled)".to_string(),
+            GateState::Off | GateState::OffDrift => match (self.minutes_left, &self.wake_at) {
+                (Some(m), Some(w)) => format!("browsers paused ({m} min left, back at {w})"),
+                (Some(m), None) => format!("browsers paused ({m} min left)"),
+                (None, _) => "browsers paused (until enabled)".to_string(),
             },
             GateState::Unknown => "browsers: unknown".to_string(),
         }
     }
 }
 
-// ---------------------------------------------------------------- gate -----
-
 pub struct Gate {
     pub paths: GatePaths,
+    /// Close browsers, rebuild the KDE menu cache, start the auto-resume
+    /// sleeper and play sounds. Off in tests so they touch only temp files.
+    pub desktop_effects: bool,
 }
 
 impl Gate {
     pub fn new() -> Result<Self> {
         Ok(Self {
             paths: GatePaths::new()?,
+            desktop_effects: true,
         })
     }
 
@@ -164,54 +162,44 @@ impl Gate {
         if let Some(parent) = self.paths.state.parent() {
             fs::create_dir_all(parent).context("failed to create browser-gate config dir")?;
         }
-        fs::write(&self.paths.state, format!("{}\n", value))
+        fs::write(&self.paths.state, format!("{value}\n"))
             .context("failed to write browser-gate state")
     }
 
-    /// Browsers that actually exist on this box, restricted to `names`.
+    fn override_path(&self, browser: &str) -> PathBuf {
+        self.paths.apps.join(format!("{browser}.desktop"))
+    }
+
+    fn system_entry(&self, browser: &str) -> PathBuf {
+        self.paths.system_apps.join(format!("{browser}.desktop"))
+    }
+
+    /// The browsers from `names` that have a system `.desktop` file.
     pub fn installed(&self, names: &[String]) -> Vec<String> {
         names
             .iter()
-            .filter(|n| self.paths.system_apps.join(format!("{n}.desktop")).exists())
+            .filter(|n| is_plain_name(n) && self.system_entry(n).exists())
             .cloned()
             .collect()
     }
 
-    fn minutes_left(&self) -> Option<u64> {
-        let raw = fs::read_to_string(&self.paths.until).ok()?;
-        let until: u64 = raw.trim().parse().ok()?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        let diff = until.checked_sub(now)?;
-        if diff == 0 {
-            return None;
-        }
-        Some((diff + 59) / 60)
-    }
-
-    fn wake_at(&self) -> Option<String> {
-        let raw = fs::read_to_string(&self.paths.until).ok()?;
-        let until: u64 = raw.trim().parse().ok()?;
-        let dt = chrono::DateTime::<Local>::from(UNIX_EPOCH + Duration::from_secs(until));
-        Some(dt.format("%H:%M").to_string())
+    /// Auto-resume deadline (unix seconds) while it is still ahead.
+    fn deadline(&self) -> Option<u64> {
+        let until: u64 = fs::read_to_string(&self.paths.until).ok()?.trim().parse().ok()?;
+        (until > unix_now()).then_some(until)
     }
 
     pub fn status(&self, names: &[String]) -> GateStatus {
         let installed = self.installed(names);
         let blocked: Vec<String> = installed
             .iter()
-            .filter(|b| {
-                let dst = self.paths.apps.join(format!("{b}.desktop"));
-                fs::read_to_string(&dst)
-                    .map(|c| c.lines().next().map(|l| l.contains(MARKER)).unwrap_or(false))
-                    .unwrap_or(false)
-            })
+            .filter(|b| is_our_override(&self.override_path(b)))
             .cloned()
             .collect();
 
-        let raw = self.state_get();
-        // Trust the filesystem over the state file: a lock is only real when
-        // the override launchers are actually in place.
-        let state = match (raw.as_str(), blocked.is_empty()) {
+        // Trust the launchers on disk over the state file: a pause is only
+        // real when the overrides are actually in place.
+        let state = match (self.state_get().as_str(), blocked.is_empty()) {
             ("off", false) => GateState::Off,
             ("off", true) => GateState::OffDrift,
             ("on", true) => GateState::On,
@@ -219,12 +207,17 @@ impl Gate {
             _ => GateState::Unknown,
         };
 
+        let deadline = self.deadline();
         GateStatus {
             state,
             blocked,
             installed,
-            minutes_left: self.minutes_left(),
-            wake_at: self.wake_at(),
+            minutes_left: deadline.map(|until| (until - unix_now()).div_ceil(60)),
+            wake_at: deadline.map(|until| {
+                chrono::DateTime::<Local>::from(UNIX_EPOCH + Duration::from_secs(until))
+                    .format("%H:%M")
+                    .to_string()
+            }),
         }
     }
 
@@ -233,29 +226,30 @@ impl Gate {
             fs::create_dir_all(parent).context("failed to create browser-gate data dir")?;
         }
         let body = format!(
-            "#!/bin/bash\n# Written by browser-gate. Do not edit; rerun 'browser-gate off' instead.\nexec \"{bin}\" _clicked \"$@\"\n"
+            "#!/bin/sh\n# Written by browser-gate. Do not edit; rerun 'browser-gate off' instead.\nexec {} _clicked \"$@\"\n",
+            shell_quote(bin)
         );
         fs::write(&self.paths.guard, body).context("failed to write guard")?;
-        let mut perms = fs::metadata(&self.paths.guard)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&self.paths.guard, perms).context("failed to chmod guard")?;
-        Ok(())
+        fs::set_permissions(&self.paths.guard, fs::Permissions::from_mode(0o755))
+            .context("failed to chmod guard")
     }
 
-    /// Rewrite a system `.desktop` into a locked override: every `Exec=` goes
-    /// through the guard and the visible name gets a `(paused)` suffix.
-    /// Everything else (icon, StartupWMClass, mimetypes) is inherited so
-    /// taskbar pins and default-browser handling keep working.
-    fn write_override(&self, src: &Path, dst: &Path, guard: &str, which: &str) -> Result<()> {
-        let content = fs::read_to_string(src)
+    /// Rewrite a system `.desktop` into a paused override: every `Exec=` goes
+    /// through the guard and the first `Name=` gets a `(paused)` suffix. The
+    /// rest (icon, StartupWMClass, mime types) is kept so taskbar pins and
+    /// default-browser handling keep working.
+    fn write_override(&self, browser: &str) -> Result<()> {
+        let src = self.system_entry(browser);
+        let dst = self.override_path(browser);
+        let content = fs::read_to_string(&src)
             .with_context(|| format!("failed to read {}", src.display()))?;
-        let mut out = String::with_capacity(content.len() + MARKER.len() + 32);
-        out.push_str(MARKER);
-        out.push('\n');
+        let guard = self.paths.guard.to_string_lossy();
+
+        let mut out = format!("{MARKER}\n");
         let mut named = false;
         for line in content.lines() {
             if line.starts_with("Exec=") {
-                out.push_str(&format!("Exec={guard} {which} %u"));
+                out.push_str(&format!("Exec={guard} {browser} %u"));
             } else if line.starts_with("Name=") && !named {
                 out.push_str(line);
                 out.push_str(" (paused)");
@@ -268,12 +262,11 @@ impl Gate {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).context("failed to create applications dir")?;
         }
-        fs::write(dst, out).with_context(|| format!("failed to write {}", dst.display()))?;
-        Ok(())
+        fs::write(&dst, out).with_context(|| format!("failed to write {}", dst.display()))
     }
 
-    /// `minutes`: None = stay locked until resumed; Some(n) = auto-unlock.
-    /// `keep`: leave already-running browsers alone.
+    /// Pause `names`. `minutes`: None stays paused until resumed, Some(n)
+    /// resumes after n minutes. `keep` leaves already-running browsers open.
     pub fn pause(
         &self,
         names: &[String],
@@ -287,51 +280,40 @@ impl Gate {
         }
         self.write_guard(bin)?;
         self.log(&format!(
-            "lock requested for: {} {}",
+            "pause requested for: {} {}",
             installed.join(" "),
             minutes.map(|m| format!("({m}m)")).unwrap_or_default()
         ));
 
-        for b in &installed {
-            let src = self.paths.system_apps.join(format!("{b}.desktop"));
-            let dst = self.paths.apps.join(format!("{b}.desktop"));
-
-            // Back up a pre-existing user override that is not ours. A plain
-            // system `.desktop` copy is not a user override — it looks like the
-            // pristine source, so it needs no backup.
-            if dst.exists() && !is_pristine_copy(&dst, &src) {
-                let first = fs::read_to_string(&dst)
-                    .ok()
-                    .and_then(|c| c.lines().next().map(str::to_string))
-                    .unwrap_or_default();
-                if !first.contains(MARKER) {
-                    let backup = dst.with_extension("desktop.browser-gate-backup");
-                    fs::copy(&dst, &backup).ok();
-                    self.log(&format!("backed up existing override: {}", backup.display()));
-                }
+        for browser in &installed {
+            let dst = self.override_path(browser);
+            // Keep a personal override the user already had, so resume can
+            // put it back. A plain copy of the system file needs no backup.
+            if dst.exists()
+                && !is_our_override(&dst)
+                && !same_content(&dst, &self.system_entry(browser))
+            {
+                let backup = dst.with_extension("desktop.browser-gate-backup");
+                fs::copy(&dst, &backup)
+                    .with_context(|| format!("failed to back up {}", dst.display()))?;
+                self.log(&format!("backed up existing override: {}", backup.display()));
             }
-
-            self.write_override(&src, &dst, self.paths.guard.to_string_lossy().as_ref(), b)?;
+            self.write_override(browser)?;
         }
 
-        // Scheduled auto-unlock.
         let _ = fs::remove_file(&self.paths.until);
         if let Some(mins) = minutes.filter(|m| *m > 0) {
-            let until = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|e| e.as_secs())
-                .unwrap_or(0)
-                + mins * 60;
+            let until = unix_now() + mins * 60;
             fs::write(&self.paths.until, until.to_string())
-                .context("failed to write auto-unlock deadline")?;
-            self.log(&format!("auto-unlock in {mins}m"));
-            self.spawn_unlocker(mins, bin);
+                .context("failed to write auto-resume deadline")?;
+            self.log(&format!("auto-resume in {mins}m"));
+            self.spawn_resumer(mins, bin);
         }
 
         self.state_set("off")?;
         self.refresh_menu_cache();
 
-        if !keep {
+        if !keep && self.desktop_effects {
             let closed = close_running(names);
             if !closed.is_empty() {
                 self.log(&format!("closed running: {}", closed.join(" ")));
@@ -342,21 +324,13 @@ impl Gate {
     }
 
     pub fn resume(&self, names: &[String]) -> Result<GateStatus> {
-        self.log("unlock requested");
-        for b in self.installed(names) {
-            let dst = self.paths.apps.join(format!("{b}.desktop"));
-            if !dst.exists() {
+        self.log("resume requested");
+        for browser in self.installed(names) {
+            let dst = self.override_path(&browser);
+            if !is_our_override(&dst) {
                 continue;
             }
-            let ours = fs::read_to_string(&dst)
-                .ok()
-                .and_then(|c| c.lines().next().map(str::to_string))
-                .map(|l| l.contains(MARKER))
-                .unwrap_or(false);
-            if !ours {
-                continue;
-            }
-            fs::remove_file(&dst).ok();
+            fs::remove_file(&dst).with_context(|| format!("failed to remove {}", dst.display()))?;
             let backup = dst.with_extension("desktop.browser-gate-backup");
             if backup.exists() {
                 let _ = fs::rename(&backup, &dst);
@@ -376,28 +350,35 @@ impl Gate {
         }
     }
 
-    /// Called by the guard when a paused browser is clicked.
+    /// Called by the guard when a paused launcher is clicked.
     pub fn clicked(&self, which: &str, args: &[String]) -> Result<()> {
-        // Self-heal: if the gate says we are open, launch the real browser.
+        // Self-heal: the gate is open but a stale override was clicked.
         if self.state_get() != "off" {
             return self.launch(which, args);
         }
 
-        let minutes = self.minutes_left();
-        let wake = self.wake_at();
-        let mut msg = match minutes {
-            Some(left) => match wake {
-                Some(w) => format!("Browsers are sleeping for {left} more minutes. Back at {w}!"),
-                None => format!("Browsers are sleeping for {left} more minutes."),
-            },
-            None => "Browsers are sleeping. A grown-up will wake them up later.".to_string(),
+        let status = self.status(&[which.to_string()]);
+        let mut msg = match (status.minutes_left, status.wake_at) {
+            (Some(left), Some(w)) => {
+                format!("Browsers are sleeping for {left} more minutes. Back at {w}!")
+            }
+            (Some(left), None) => format!("Browsers are sleeping for {left} more minutes."),
+            (None, _) => "Browsers are sleeping. A grown-up will wake them up later.".to_string(),
         };
         msg.push_str("\nFor now: games!");
 
-        self.log("clicked (locked)");
+        self.log("clicked while paused");
+        if !self.desktop_effects {
+            return Ok(());
+        }
         chime();
-        speak("Browsers are sleeping. Time for games!");
-        // Auto-dismiss so the notice never sits in front of the kid forever.
+        let _ = Command::new("espeak-ng")
+            .args(["-s", "145", "Browsers are sleeping. Time for games!"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        // Auto-dismiss so the notice never sits in front of the child.
         let _ = Command::new("zenity")
             .args([
                 "--info",
@@ -415,19 +396,16 @@ impl Gate {
     }
 
     fn launch(&self, which: &str, args: &[String]) -> Result<()> {
-        let allowed = DEFAULT_BROWSERS.contains(&which)
-            || self
-                .installed(&DEFAULT_BROWSERS.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-                .iter()
-                .any(|b| b == which);
-        if !allowed {
-            bail!("refusing to launch unlisted program: {which}");
+        if !is_plain_name(which) || !self.system_entry(which).exists() {
+            bail!("refusing to launch {which}: it has no system .desktop entry");
         }
         let bin = Path::new(LAUNCH_DIR).join(which);
         if !bin.exists() {
             bail!("{} is not installed", bin.display());
         }
-        // Detach: the browser outlives the guard.
+        if !self.desktop_effects {
+            return Ok(());
+        }
         Command::new(&bin)
             .args(args)
             .stdin(Stdio::null())
@@ -438,43 +416,41 @@ impl Gate {
         Ok(())
     }
 
-    /// Re-run the auto-unlock check; called by the detached sleeper.
+    /// Auto-resume check, run by the detached sleeper. Resumes once the
+    /// deadline has passed, otherwise sleeps again.
     pub fn tick(&self, names: &[String], bin: &str) -> Result<()> {
-        let raw = match fs::read_to_string(&self.paths.until) {
-            Ok(r) => r,
-            Err(_) => return Ok(()),
+        let Some(until) = fs::read_to_string(&self.paths.until)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+        else {
+            return Ok(());
         };
-        let until: u64 = match raw.trim().parse() {
-            Ok(u) => u,
-            Err(_) => return Ok(()),
-        };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|e| e.as_secs())
-            .unwrap_or(0);
-
+        let now = unix_now();
         if now >= until {
-            self.log("auto-unlock fired");
-            chime();
+            self.log("auto-resume fired");
+            if self.desktop_effects {
+                chime();
+            }
             self.resume(names)?;
         } else {
-            let secs = until - now;
-            self.spawn_unlocker(secs.div_ceil(60), bin);
+            self.spawn_resumer((until - now).div_ceil(60), bin);
         }
         Ok(())
     }
 
-    fn spawn_unlocker(&self, minutes: u64, bin: &str) {
-        // Detached sleeper: no systemd/timer dependency, survives shell exit.
+    /// Detached `sleep; browser-gate _tick`: needs no systemd timer and
+    /// survives the shell that started it.
+    fn spawn_resumer(&self, minutes: u64, bin: &str) {
+        if !self.desktop_effects {
+            return;
+        }
         let script = format!(
             "sleep {}; exec {} _tick",
             minutes.saturating_mul(60),
             shell_quote(bin)
         );
         let _ = Command::new("setsid")
-            .arg("sh")
-            .arg("-c")
-            .arg(script)
+            .args(["sh", "-c", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -482,110 +458,217 @@ impl Gate {
     }
 
     fn refresh_menu_cache(&self) {
-        let _ = Command::new("kbuildsycoca6")
-            .arg("--noincremental")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .or_else(|_| {
-                Command::new("kbuildsycoca")
-                    .arg("--noincremental")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-            });
-    }
-}
-
-/// True when `dst` holds unmodified content of the system desktop file, i.e.
-/// nobody had a personal override there before we arrived.
-fn is_pristine_copy(dst: &Path, src: &Path) -> bool {
-    let (a, b) = match (fs::read_to_string(dst), fs::read_to_string(src)) {
-        (Ok(a), Ok(b)) => (a, b),
-        _ => return false,
-    };
-    a.trim() == b.trim()
-}
-
-fn close_running(names: &[String]) -> Vec<String> {
-    let mut closed = Vec::new();
-    for name in names {
-        let ok = Command::new("pkill")
-            .args(["-TERM", "-x", name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            closed.push(name.clone());
+        if !self.desktop_effects {
+            return;
+        }
+        for program in ["kbuildsycoca6", "kbuildsycoca5"] {
+            let ran = Command::new(program)
+                .arg("--noincremental")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok();
+            if ran {
+                return;
+            }
         }
     }
-    closed
+}
+
+/// A browser name usable in a file name and under `/usr/bin`.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains('/')
+}
+
+/// True when `path` is an override written by the gate.
+fn is_our_override(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .map(|c| c.lines().next().is_some_and(|l| l.contains(MARKER)))
+        .unwrap_or(false)
+}
+
+fn same_content(a: &Path, b: &Path) -> bool {
+    match (fs::read_to_string(a), fs::read_to_string(b)) {
+        (Ok(a), Ok(b)) => a.trim() == b.trim(),
+        _ => false,
+    }
+}
+
+/// `pkill -TERM -x` each browser (a graceful close keeps the session).
+fn close_running(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| {
+            Command::new("pkill")
+                .args(["-TERM", "-x", name.as_str()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .cloned()
+        .collect()
 }
 
 fn chime() {
-    let a = Command::new("canberra-gtk-play")
+    let played = Command::new("canberra-gtk-play")
         .args(["-i", "complete"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if a {
-        return;
+        .is_ok_and(|s| s.success());
+    if !played {
+        let _ = Command::new("paplay")
+            .arg("/usr/share/sounds/freedesktop/stereo/complete.oga")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
-    let _ = Command::new("paplay")
-        .arg("/usr/share/sounds/freedesktop/stereo/complete.oga")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-fn speak(text: &str) {
-    let _ = Command::new("espeak-ng")
-        .args(["-s", "145", text])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
 }
 
 fn shell_quote(arg: &str) -> String {
-    if arg
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':'))
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':'))
     {
         return arg.to_string();
     }
-    format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
-/// Best-effort path to this binary for the guard script, so the gate keeps
-/// working from any install location (PATH, /usr/bin, sibling build dir).
-pub fn resolve_bin() -> String {
-    if let Ok(exe) = std::env::current_exe() {
-        if exe.file_name().and_then(|n| n.to_str()) == Some("browser-gate") && exe.exists() {
-            return exe.to_string_lossy().into_owned();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lct_common::testutil::TempDir;
+
+    fn gate(dir: &TempDir) -> Gate {
+        let root = dir.path();
+        let system = root.join("usr-share-applications");
+        fs::create_dir_all(&system).unwrap();
+        for name in ["firefox", "librewolf"] {
+            fs::write(
+                system.join(format!("{name}.desktop")),
+                format!("[Desktop Entry]\nName={name}\nExec=/usr/bin/{name} %u\nIcon={name}\n"),
+            )
+            .unwrap();
         }
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("browser-gate");
-            if sibling.exists() {
-                return sibling.to_string_lossy().into_owned();
-            }
+        Gate {
+            paths: GatePaths::under(&root.join("config"), &root.join("data"), &system),
+            desktop_effects: false,
         }
     }
-    "browser-gate".to_string()
-}
 
-pub fn names_or_default(names: Option<Vec<String>>) -> Vec<String> {
-    match names {
-        Some(v) if !v.is_empty() => v,
-        _ => DEFAULT_BROWSERS.iter().map(|s| s.to_string()).collect(),
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn pause_writes_overrides_and_resume_removes_them() {
+        let dir = TempDir::new("gate-pause");
+        let gate = gate(&dir);
+        let list = names(&["firefox", "librewolf", "notinstalled"]);
+
+        let status = gate.pause(&list, None, true, "/opt/x/browser-gate").unwrap();
+        assert_eq!(status.state, GateState::Off);
+        assert_eq!(status.blocked, names(&["firefox", "librewolf"]));
+        let written = fs::read_to_string(gate.override_path("firefox")).unwrap();
+        assert!(written.starts_with(MARKER));
+        assert!(written.contains("Name=firefox (paused)"));
+        assert!(written.contains(&format!("Exec={} firefox %u", gate.paths.guard.display())));
+        assert!(fs::read_to_string(&gate.paths.guard)
+            .unwrap()
+            .contains("exec /opt/x/browser-gate _clicked"));
+
+        let status = gate.resume(&list).unwrap();
+        assert_eq!(status.state, GateState::On);
+        assert!(!gate.override_path("firefox").exists());
+    }
+
+    #[test]
+    fn existing_user_override_is_backed_up_and_restored() {
+        let dir = TempDir::new("gate-backup");
+        let gate = gate(&dir);
+        let list = names(&["firefox"]);
+        fs::create_dir_all(&gate.paths.apps).unwrap();
+        fs::write(gate.override_path("firefox"), "[Desktop Entry]\nName=Mine\n").unwrap();
+
+        gate.pause(&list, None, true, "browser-gate").unwrap();
+        // Pausing twice must not back up our own override over the user's.
+        gate.pause(&list, None, true, "browser-gate").unwrap();
+        gate.resume(&list).unwrap();
+        assert_eq!(
+            fs::read_to_string(gate.override_path("firefox")).unwrap(),
+            "[Desktop Entry]\nName=Mine\n"
+        );
+    }
+
+    #[test]
+    fn timed_pause_reports_minutes_and_wake_time() {
+        let dir = TempDir::new("gate-timed");
+        let gate = gate(&dir);
+        let status = gate.pause(&names(&["firefox"]), Some(30), true, "bg").unwrap();
+        assert_eq!(status.minutes_left, Some(30));
+        assert!(status.wake_at.is_some());
+        assert!(status.summary().contains("30 min left"));
+    }
+
+    #[test]
+    fn past_deadline_is_not_reported() {
+        // B8: an expired deadline must not show a wake time.
+        let dir = TempDir::new("gate-past");
+        let gate = gate(&dir);
+        gate.pause(&names(&["firefox"]), None, true, "bg").unwrap();
+        fs::write(&gate.paths.until, (unix_now() - 60).to_string()).unwrap();
+        let status = gate.status(&names(&["firefox"]));
+        assert_eq!(status.minutes_left, None);
+        assert_eq!(status.wake_at, None);
+    }
+
+    #[test]
+    fn tick_resumes_after_the_deadline() {
+        let dir = TempDir::new("gate-tick");
+        let gate = gate(&dir);
+        let list = names(&["firefox"]);
+        gate.pause(&list, Some(5), true, "bg").unwrap();
+        gate.tick(&list, "bg").unwrap();
+        assert!(gate.status(&list).is_locked());
+        fs::write(&gate.paths.until, (unix_now() - 1).to_string()).unwrap();
+        gate.tick(&list, "bg").unwrap();
+        assert_eq!(gate.status(&list).state, GateState::On);
+    }
+
+    #[test]
+    fn toggle_flips_state() {
+        let dir = TempDir::new("gate-toggle");
+        let gate = gate(&dir);
+        let list = names(&["firefox"]);
+        assert!(gate.toggle(&list, "bg").unwrap().is_locked());
+        assert!(!gate.toggle(&list, "bg").unwrap().is_locked());
+    }
+
+    #[test]
+    fn self_heal_accepts_any_system_browser_but_not_paths() {
+        // B6: a configured browser other than firefox/chromium may self-heal.
+        let dir = TempDir::new("gate-launch");
+        let gate = gate(&dir);
+        let err = gate.launch("librewolf", &[]).unwrap_err().to_string();
+        assert!(!err.contains("refusing"), "{err}");
+        assert!(gate.launch("../../bin/sh", &[]).is_err());
+        assert!(gate
+            .launch("unknown", &[])
+            .unwrap_err()
+            .to_string()
+            .contains("refusing"));
+    }
+
+    #[test]
+    fn shell_quote_handles_spaces_and_quotes() {
+        assert_eq!(shell_quote("/usr/bin/browser-gate"), "/usr/bin/browser-gate");
+        assert_eq!(shell_quote("/a b/it's"), "'/a b/it'\\''s'");
     }
 }

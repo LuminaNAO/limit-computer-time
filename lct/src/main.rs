@@ -1,312 +1,17 @@
-use std::fs;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use chrono::{Local, NaiveDate};
-use serde::{Deserialize, Serialize};
+use chrono::Local;
 
 use browser_gate::Gate;
-
-const APP_DIR: &str = "lct";
-const CONFIG_FILE: &str = "config.toml";
-const STATE_FILE: &str = "state.json";
-const BREAK_REQUEST_FILE: &str = "break-request.json";
-const DEFAULT_DAILY_HOURS: u64 = 5;
-const DEFAULT_GRACE_SECONDS: u64 = 5;
-const DEFAULT_MIN_GRACE_SECONDS: u64 = 2;
-const DEFAULT_RECOVERY_SECONDS: u64 = 60;
-const DEFAULT_MAX_STINT_MINUTES: u64 = 120;
-const DEFAULT_MIN_BREAK_MINUTES: u64 = 60;
-const MAX_DAILY_MINUTES: u64 = 24 * 60;
-/// Bump when the on-disk config layout changes in a way that needs migration.
-const CONFIG_VERSION: u32 = 1;
-
-// Field-level serde defaults so a config written by an older version (missing
-// whole sections or individual keys) still deserializes cleanly. Unknown keys
-// from a newer version are ignored, keeping forward compatibility too.
-fn default_config_version() -> u32 {
-    CONFIG_VERSION
-}
-fn default_daily_hours() -> u64 {
-    DEFAULT_DAILY_HOURS
-}
-fn default_reset_mode() -> String {
-    "midnight".to_string()
-}
-fn default_true() -> bool {
-    true
-}
-fn default_overlay_position() -> String {
-    "bottom-right".to_string()
-}
-fn default_grace_seconds() -> u64 {
-    DEFAULT_GRACE_SECONDS
-}
-fn default_min_grace_seconds() -> u64 {
-    DEFAULT_MIN_GRACE_SECONDS
-}
-fn default_recovery_seconds() -> u64 {
-    DEFAULT_RECOVERY_SECONDS
-}
-fn default_max_stint_minutes() -> u64 {
-    DEFAULT_MAX_STINT_MINUTES
-}
-fn default_min_break_minutes() -> u64 {
-    DEFAULT_MIN_BREAK_MINUTES
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Config {
-    #[serde(default = "default_config_version")]
-    version: u32,
-    #[serde(default)]
-    time: TimeConfig,
-    #[serde(default)]
-    reset: ResetConfig,
-    #[serde(default)]
-    overlay: OverlayConfig,
-    #[serde(default)]
-    audio: AudioConfig,
-    #[serde(default)]
-    lock: LockConfig,
-    #[serde(default)]
-    stint: StintConfig,
-    #[serde(default)]
-    browsers: BrowserConfig,
-}
-
-/// Automatic browser pause/resume policy. Mirrors the TUI's section of the
-/// same name so both binaries read one config file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BrowserConfig {
-    #[serde(default)]
-    enabled: bool,
-    /// "off" | "on_expiry" | "disabled"
-    #[serde(default = "default_browser_mode")]
-    mode: String,
-    #[serde(default = "default_browser_names")]
-    names: Vec<String>,
-    /// Resume browsers this many minutes after expiry. 0 = stay paused.
-    #[serde(default)]
-    relock_temp_minutes: u64,
-    /// Pause browsers while a break is running.
-    #[serde(default = "default_true")]
-    pause_on_break: bool,
-}
-
-fn default_browser_mode() -> String {
-    "off".to_string()
-}
-
-fn default_browser_names() -> Vec<String> {
-    vec!["firefox".to_string(), "chromium".to_string()]
-}
-
-impl Default for BrowserConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            mode: "off".to_string(),
-            names: default_browser_names(),
-            relock_temp_minutes: 0,
-            pause_on_break: true,
-        }
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            version: CONFIG_VERSION,
-            time: TimeConfig::default(),
-            reset: ResetConfig::default(),
-            overlay: OverlayConfig::default(),
-            audio: AudioConfig::default(),
-            lock: LockConfig::default(),
-            stint: StintConfig::default(),
-            browsers: BrowserConfig::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TimeConfig {
-    #[serde(default = "default_daily_hours")]
-    daily_hours: u64,
-    #[serde(default)]
-    daily_minutes: u64,
-    /// Optional earliest-start gate in "HH:MM" (local). Before this time the
-    /// machine is treated as break-time; unlocking runs the standard grace
-    /// countdown with declining returns.
-    #[serde(default)]
-    earliest_start: Option<String>,
-}
-
-impl Default for TimeConfig {
-    fn default() -> Self {
-        Self {
-            daily_hours: DEFAULT_DAILY_HOURS,
-            daily_minutes: 0,
-            earliest_start: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ResetConfig {
-    #[serde(default = "default_reset_mode")]
-    mode: String,
-}
-
-impl Default for ResetConfig {
-    fn default() -> Self {
-        Self {
-            mode: "midnight".to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct OverlayConfig {
-    #[serde(default = "default_true")]
-    enabled: bool,
-    #[serde(default = "default_overlay_position")]
-    position: String,
-}
-
-impl Default for OverlayConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            position: "bottom-right".to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AudioConfig {
-    #[serde(default = "default_true")]
-    enabled: bool,
-}
-
-impl Default for AudioConfig {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LockConfig {
-    #[serde(default = "default_grace_seconds")]
-    grace_seconds: u64,
-    #[serde(default)]
-    decline_enabled: bool,
-    #[serde(default = "default_min_grace_seconds")]
-    min_grace_seconds: u64,
-    #[serde(default = "default_recovery_seconds")]
-    recovery_seconds: u64,
-}
-
-impl Default for LockConfig {
-    fn default() -> Self {
-        Self {
-            grace_seconds: DEFAULT_GRACE_SECONDS,
-            decline_enabled: false,
-            min_grace_seconds: DEFAULT_MIN_GRACE_SECONDS,
-            recovery_seconds: DEFAULT_RECOVERY_SECONDS,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StintConfig {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default = "default_max_stint_minutes")]
-    max_stint_minutes: u64,
-    #[serde(default = "default_min_break_minutes")]
-    min_break_minutes: u64,
-}
-
-impl Default for StintConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            max_stint_minutes: DEFAULT_MAX_STINT_MINUTES,
-            min_break_minutes: DEFAULT_MIN_BREAK_MINUTES,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct State {
-    date: NaiveDate,
-    #[serde(default)]
-    daily_budget_seconds: u64,
-    #[serde(default)]
-    remaining_seconds: u64,
-    #[serde(default)]
-    expired: bool,
-    #[serde(default)]
-    locked: bool,
-    #[serde(default)]
-    grace_remaining_seconds: u64,
-    #[serde(default)]
-    grace_level: u32,
-    #[serde(default)]
-    stint_enabled: bool,
-    #[serde(default)]
-    stint_budget_seconds: u64,
-    #[serde(default)]
-    stint_remaining_seconds: u64,
-    #[serde(default)]
-    on_break: bool,
-    #[serde(default)]
-    break_remaining_seconds: u64,
-    /// Seconds remaining until the earliest-start gate opens.
-    #[serde(default)]
-    start_remaining_seconds: u64,
-    /// Unix timestamp of the last state write, so readers can tell a live
-    /// countdown from a stale file left behind by a stopped daemon.
-    #[serde(default)]
-    updated_at: u64,
-    #[serde(default)]
-    message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BreakRequest {
-    break_seconds: u64,
-}
-
-impl State {
-    fn fresh(config: &Config, date: NaiveDate) -> Self {
-        let max_stint = config.max_stint_seconds();
-        let start_remaining = config.earliest_start_remaining(date);
-        Self {
-            date,
-            daily_budget_seconds: config.daily_seconds(),
-            remaining_seconds: config.daily_seconds(),
-            expired: false,
-            locked: false,
-            grace_remaining_seconds: 0,
-            grace_level: 0,
-            stint_enabled: config.stint.enabled,
-            stint_budget_seconds: max_stint,
-            stint_remaining_seconds: max_stint,
-            on_break: false,
-            break_remaining_seconds: 0,
-            start_remaining_seconds: start_remaining.unwrap_or(0),
-            updated_at: 0,
-            message: "running".to_string(),
-        }
-    }
-}
+use lct_common::config::{Config, MAX_DAILY_MINUTES};
+use lct_common::desktop::{is_screen_locked, lock_screen, play_alarm};
+use lct_common::paths::Paths;
+use lct_common::state::{format_hms, BreakRequest, State};
 
 fn try_begin_manual_break(state: &mut State, break_seconds: u64, policy: &mut GracePolicy) -> bool {
     if state.expired {
@@ -333,62 +38,6 @@ fn begin_manual_break(state: &mut State, break_seconds: u64, policy: &mut GraceP
         format_hms(state.break_remaining_seconds)
     );
     policy.reset();
-}
-
-impl Config {
-    fn daily_seconds(&self) -> u64 {
-        self.time
-            .daily_hours
-            .saturating_mul(60)
-            .saturating_add(self.time.daily_minutes)
-            .clamp(1, MAX_DAILY_MINUTES)
-            * 60
-    }
-
-    fn max_stint_seconds(&self) -> u64 {
-        self.stint.max_stint_minutes.clamp(1, MAX_DAILY_MINUTES) * 60
-    }
-
-    fn min_break_seconds(&self) -> u64 {
-        self.stint.min_break_minutes.clamp(1, MAX_DAILY_MINUTES) * 60
-    }
-
-    /// Parse `earliest_start` ("HH:MM") into seconds since midnight, or None.
-    fn earliest_start_seconds(&self) -> Option<u64> {
-        let s = self.time.earliest_start.as_ref()?;
-        let parts: Vec<&str> = s.split(':').collect();
-        if parts.len() != 2 {
-            return None;
-        }
-        let h: u64 = parts[0].parse().ok()?;
-        let m: u64 = parts[1].parse().ok()?;
-        if h > 23 || m > 59 {
-            return None;
-        }
-        Some(h * 3600 + m * 60)
-    }
-
-    /// Seconds from `now` (local) until the earliest-start gate, or None if
-    /// the gate is not configured or has already passed today.
-    fn earliest_start_remaining(&self, date: NaiveDate) -> Option<u64> {
-        let gate = self.earliest_start_seconds()?;
-        let now = Local::now();
-        let today_start = date.and_hms_opt(0, 0, 0).unwrap();
-        let now_seconds = now.naive_local().signed_duration_since(today_start).num_seconds() as u64;
-        gate.checked_sub(now_seconds)
-    }
-
-    /// Grace duration for the current decline level. With declining grace off,
-    /// this is always the flat configured grace.
-    fn grace_for_level(&self, level: u32) -> Duration {
-        if !self.lock.decline_enabled {
-            return Duration::from_secs(self.lock.grace_seconds);
-        }
-        let max = self.lock.grace_seconds as f64;
-        let floor = (self.lock.min_grace_seconds as f64).min(max);
-        let divisor = 2f64.powi(level.min(40) as i32);
-        Duration::from_secs_f64((max / divisor).max(floor))
-    }
 }
 
 /// In-memory bookkeeping for the relock grace countdown and the declining-grace
@@ -419,9 +68,9 @@ impl GracePolicy {
     }
 }
 
+/// Spoken thresholds already announced today, and when the next alarm may ring.
 struct CueState {
     fired: Vec<u64>,
-    alarm_active: bool,
     next_alarm: Instant,
 }
 
@@ -429,34 +78,28 @@ impl CueState {
     fn new() -> Self {
         Self {
             fired: Vec::new(),
-            alarm_active: false,
             next_alarm: Instant::now(),
         }
     }
 
     fn reset(&mut self) {
-        self.fired.clear();
-        self.alarm_active = false;
-        self.next_alarm = Instant::now();
+        *self = Self::new();
     }
 }
 
 fn main() -> Result<()> {
     let paths = Paths::new()?;
-    fs::create_dir_all(&paths.config_dir).context("failed to create config directory")?;
+    std::fs::create_dir_all(&paths.config_dir).context("failed to create config directory")?;
 
-    let _lock = acquire_instance_lock(&paths.config_dir.join("lct.lock"))?;
+    let _lock = acquire_instance_lock(&paths.instance_lock)?;
 
-    let mut config = load_and_migrate_config(&paths.config_path);
+    let mut config = Config::load_and_migrate(&paths.config);
     let today = Local::now().date_naive();
-    let mut state = load_state(&paths.state_path).unwrap_or_else(|| State::fresh(&config, today));
-
-    if state.date != today {
-        state = State::fresh(&config, today);
-    }
+    let mut state = State::load(&paths.state)
+        .filter(|state| state.date == today)
+        .unwrap_or_else(|| State::fresh(&config, today));
     apply_budget_change(&mut state, &config);
-
-    write_state(&paths.state_path, &mut state)?;
+    state.save(&paths.state)?;
 
     let mut cue_state = CueState::new();
     let mut last_tick = Instant::now();
@@ -472,7 +115,7 @@ fn main() -> Result<()> {
     loop {
         // Tolerant reload: a transient or malformed mid-run config write must
         // not crash the daemon, so keep the last good config on parse failure.
-        if let Some(reloaded) = reload_config(&paths.config_path) {
+        if let Some(reloaded) = Config::try_load(&paths.config) {
             config = reloaded;
         }
         let now_date = Local::now().date_naive();
@@ -482,7 +125,9 @@ fn main() -> Result<()> {
             grace_policy.reset();
             away_streak_seconds = 0;
         }
-        apply_budget_change(&mut state, &config);
+        if apply_budget_change(&mut state, &config) {
+            cue_state.reset();
+        }
         apply_stint_change(&mut state, &config);
         apply_earliest_start_change(&mut state, &config);
 
@@ -490,7 +135,7 @@ fn main() -> Result<()> {
         let elapsed = now.saturating_duration_since(last_tick);
         last_tick = now;
 
-        if let Some(request) = consume_break_request(&paths.break_request_path) {
+        if let Some(request) = BreakRequest::consume(&paths.break_request) {
             if try_begin_manual_break(&mut state, request.break_seconds, &mut grace_policy) {
                 away_streak_seconds = 0;
                 lock_screen();
@@ -500,9 +145,7 @@ fn main() -> Result<()> {
         let locked = is_screen_locked();
 
         // Earliest-start gate: before the configured time, treat as break.
-        if config.earliest_start_seconds().is_some()
-            && state.start_remaining_seconds > 0
-        {
+        if state.start_remaining_seconds > 0 {
             handle_earliest_start(&config, &mut state, locked, was_locked, &mut grace_policy, elapsed);
             away_streak_seconds = 0;
         } else if state.expired {
@@ -562,7 +205,7 @@ fn main() -> Result<()> {
         sync_browser_policy(&config, &state, &mut browser_tracker, browser_gate.as_ref());
 
         state.locked = locked;
-        write_state(&paths.state_path, &mut state)?;
+        state.save(&paths.state)?;
         was_locked = locked;
         thread::sleep(Duration::from_secs(1));
     }
@@ -638,7 +281,7 @@ fn sync_browser_policy(
     }
 
     let names = &config.browsers.names;
-    let bin = browser_gate::resolve_bin();
+    let bin = lct_common::desktop::find_binary("browser-gate");
     match desired {
         Some(true) => {
             // A break has a length; expiry may have a temporary resume window.
@@ -661,7 +304,7 @@ fn sync_browser_policy(
                 Err(e) => eprintln!("lct: could not pause browsers: {e}"),
             }
         }
-        Some(false) | None => match gate.resume(names) {
+        _ => match gate.resume(names) {
             Ok(_) => {
                 eprintln!("lct: browsers enabled");
                 tracker.applied = Some(false);
@@ -686,17 +329,27 @@ fn acquire_instance_lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn apply_budget_change(state: &mut State, config: &Config) {
+/// Follow a budget edit while keeping the time already used today, so
+/// changing 5h to 4h after 3h of use leaves 1h, not 4h. Returns true when the
+/// budget changed.
+fn apply_budget_change(state: &mut State, config: &Config) -> bool {
     let budget_seconds = config.daily_seconds();
     if state.daily_budget_seconds == budget_seconds {
-        return;
+        return false;
     }
 
+    let used = state
+        .daily_budget_seconds
+        .saturating_sub(state.remaining_seconds);
     state.daily_budget_seconds = budget_seconds;
-    state.remaining_seconds = budget_seconds;
-    state.expired = false;
-    state.grace_remaining_seconds = 0;
+    state.remaining_seconds = budget_seconds.saturating_sub(used);
+    // At zero the main loop expires and locks on the next unlocked tick.
+    if state.remaining_seconds > 0 {
+        state.expired = false;
+        state.grace_remaining_seconds = 0;
+    }
     state.message = "budget updated".to_string();
+    true
 }
 
 fn handle_expired(
@@ -854,10 +507,11 @@ fn handle_earliest_start(
     }
 }
 
+/// Recompute the earliest-start countdown from the clock every tick. Zero once
+/// the gate has opened or is unset, so a skipped second or a removed setting
+/// cannot leave a stale countdown behind.
 fn apply_earliest_start_change(state: &mut State, config: &Config) {
-    if let Some(remaining) = config.earliest_start_remaining(state.date) {
-        state.start_remaining_seconds = remaining;
-    }
+    state.start_remaining_seconds = config.earliest_start_remaining(state.date).unwrap_or(0);
 }
 
 fn handle_break(
@@ -901,13 +555,6 @@ fn handle_break(
     }
 }
 
-fn format_hms(total_seconds: u64) -> String {
-    let h = total_seconds / 3600;
-    let m = (total_seconds % 3600) / 60;
-    let s = total_seconds % 60;
-    format!("{h:02}:{m:02}:{s:02}")
-}
-
 fn elapsed_seconds_for_timer(elapsed: Duration) -> u64 {
     if elapsed > Duration::from_secs(5) {
         0
@@ -940,21 +587,15 @@ fn handle_audio_cues(
         {
             cue_state.fired.push(threshold);
             speak_threshold(threshold);
-            if threshold == 5 * 60 {
-                cue_state.alarm_active = true;
-            }
         }
     }
 
-    if state.remaining_seconds <= 5 * 60 {
-        cue_state.alarm_active = true;
-    }
-
-    if cue_state.alarm_active
-        && state.remaining_seconds > 0
-        && Instant::now() >= cue_state.next_alarm
-    {
-        play_alarm();
+    // The alarm follows the clock, so adding time after it started stops it.
+    let alarm_due = state.remaining_seconds > 0 && state.remaining_seconds <= 5 * 60;
+    if alarm_due && Instant::now() >= cue_state.next_alarm {
+        if !play_alarm() {
+            eprintln!("lct: failed to start an alarm sound command");
+        }
         cue_state.next_alarm = Instant::now() + Duration::from_secs(10);
     }
 }
@@ -979,257 +620,17 @@ fn speak_threshold(seconds: u64) {
         _ => return,
     };
 
-    if Command::new("espeak-ng")
-        .arg(&text)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-    {
-        return;
-    }
-
-    let _ = Command::new("spd-say")
-        .arg(&text)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
-
-fn play_alarm() {
-    if play_sound_file("/usr/share/sounds/ocean/stereo/alarm-clock-elapsed.oga")
-        || play_sound_file("/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga")
-        || play_sound_file("/usr/share/sounds/freedesktop/stereo/dialog-warning.oga")
-        || play_sound_event("alarm-clock-elapsed")
-        || play_sound_event("dialog-warning")
-        || play_sound_event("bell")
-    {
-        return;
-    }
-
-    eprintln!("lct: failed to start an alarm sound command");
-}
-
-fn play_sound_file(path: &str) -> bool {
-    if !Path::new(path).exists() {
-        return false;
-    }
-
-    for program in ["pw-play", "paplay"] {
-        if Command::new(program)
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
-        {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn play_sound_event(event: &str) -> bool {
-    Command::new("canberra-gtk-play")
-        .args(["-i", event])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-}
-
-fn lock_screen() {
-    for program in ["qdbus6", "qdbus"] {
-        match Command::new(program)
-            .args([
-                "org.freedesktop.ScreenSaver",
-                "/ScreenSaver",
-                "org.freedesktop.ScreenSaver.Lock",
-            ])
-            .status()
-        {
-            Ok(status) if status.success() => return,
-            _ => {}
-        }
-    }
-
-    let _ = Command::new("loginctl").arg("lock-session").status();
-}
-
-fn is_screen_locked() -> bool {
-    for program in ["qdbus6", "qdbus"] {
-        let output = Command::new(program)
-            .args([
-                "org.freedesktop.ScreenSaver",
-                "/ScreenSaver",
-                "org.freedesktop.ScreenSaver.GetActive",
-            ])
-            .output();
-
-        if let Ok(output) = output {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                return stdout.trim().eq_ignore_ascii_case("true");
-            }
-        }
-    }
-
-    if let Ok(session_id) = std::env::var("XDG_SESSION_ID") {
-        let output = Command::new("loginctl")
-            .args(["show-session", &session_id, "-p", "LockedHint", "--value"])
-            .output();
-
-        if let Ok(output) = output {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                return stdout.trim().eq_ignore_ascii_case("yes")
-                    || stdout.trim().eq_ignore_ascii_case("true");
-            }
-        }
-    }
-
-    false
-}
-
-/// Startup config load that tolerates older/newer/broken formats and writes the
-/// normalized config back so new sections appear on disk after an upgrade.
-fn load_and_migrate_config(path: &Path) -> Config {
-    if !path.exists() {
-        let config = Config::default();
-        if let Err(e) = write_config(path, &config) {
-            eprintln!("lct: failed to write initial config: {e}");
-        }
-        return config;
-    }
-
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) => {
-            eprintln!("lct: failed to read config ({e}); using defaults");
-            return Config::default();
-        }
-    };
-
-    let mut config = match toml::from_str::<Config>(&content) {
-        Ok(config) => config,
-        Err(e) => {
-            // Field-level defaults already cover missing keys, so reaching here
-            // means the file is genuinely incompatible. Preserve it and reset.
-            let backup = path.with_extension("toml.bak");
-            eprintln!(
-                "lct: config is incompatible ({e}); backing up to {} and resetting to defaults",
-                backup.display()
-            );
-            let _ = fs::rename(path, &backup);
-            let config = Config::default();
-            let _ = write_config(path, &config);
-            return config;
-        }
-    };
-
-    // Stamp the current schema version and persist any newly added defaults so
-    // the on-disk file stays current. Only rewrite when something changed to
-    // avoid needless churn.
-    config.version = CONFIG_VERSION;
-    match toml::to_string_pretty(&config) {
-        Ok(normalized) if normalized != content => {
-            if let Err(e) = write_config(path, &config) {
-                eprintln!("lct: failed to migrate config on disk: {e}");
-            }
-        }
-        _ => {}
-    }
-
-    config
-}
-
-/// In-loop reload used to pick up live edits. Returns None (keep the last good
-/// config) on any read/parse error so a transient bad write can't crash us.
-fn reload_config(path: &Path) -> Option<Config> {
-    let content = fs::read_to_string(path).ok()?;
-    toml::from_str::<Config>(&content).ok()
-}
-
-fn write_config(path: &Path, config: &Config) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).context("failed to create config directory")?;
-    }
-    fs::write(path, toml::to_string_pretty(config)?).context("failed to write config")
-}
-
-fn load_state(path: &Path) -> Option<State> {
-    let content = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
-}
-
-fn write_state(path: &Path, state: &mut State) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).context("failed to create state directory")?;
-    }
-    state.updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|epoch| epoch.as_secs())
-        .unwrap_or(0);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(state)?).context("failed to write state")?;
-    fs::rename(tmp, path).context("failed to replace state")
-}
-
-fn consume_break_request(path: &Path) -> Option<BreakRequest> {
-    let contents = fs::read_to_string(path).ok()?;
-    let request = match serde_json::from_str::<BreakRequest>(&contents) {
-        Ok(request) => request,
-        Err(e) => {
-            eprintln!("lct: failed to parse break request: {e}");
-            let _ = fs::remove_file(path);
-            return None;
-        }
-    };
-    if request.break_seconds == 0 {
-        let _ = fs::remove_file(path);
-        return None;
-    }
-    if let Err(e) = fs::remove_file(path) {
-        eprintln!("lct: failed to remove consumed break request: {e}");
-    }
-    Some(request)
-}
-
-struct Paths {
-    config_dir: PathBuf,
-    config_path: PathBuf,
-    state_path: PathBuf,
-    break_request_path: PathBuf,
-}
-
-impl Paths {
-    fn new() -> Result<Self> {
-        let home = home_dir()?;
-        let config_dir = home.join(".config").join(APP_DIR);
-        Ok(Self {
-            config_path: config_dir.join(CONFIG_FILE),
-            state_path: config_dir.join(STATE_FILE),
-            break_request_path: config_dir.join(BREAK_REQUEST_FILE),
-            config_dir,
-        })
-    }
-}
-
-fn home_dir() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .context("failed to locate home directory from HOME")
+    lct_common::desktop::speak(&text);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
+    use lct_common::config::{
+        CONFIG_VERSION, DEFAULT_MAX_STINT_MINUTES, DEFAULT_MIN_GRACE_SECONDS,
+        DEFAULT_RECOVERY_SECONDS,
+    };
 
     #[test]
     fn daily_seconds_clamps_to_one_day() {
@@ -1275,6 +676,61 @@ mod tests {
         assert_eq!(state.daily_budget_seconds, 5 * 60);
         assert_eq!(state.remaining_seconds, 5 * 60);
         assert!(!state.expired);
+    }
+
+    #[test]
+    fn budget_change_keeps_time_already_used() {
+        // B3: 5h budget, 3h used, lowered to 4h -> 1h left, not 4h.
+        let date = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let mut state = State::fresh(&Config::default(), date);
+        state.remaining_seconds = 2 * 3600;
+
+        let mut lower = Config::default();
+        lower.time.daily_hours = 4;
+        assert!(apply_budget_change(&mut state, &lower));
+        assert_eq!(state.remaining_seconds, 3600);
+        assert!(!apply_budget_change(&mut state, &lower));
+
+        // Lowered below the time used: nothing left.
+        let mut tiny = Config::default();
+        tiny.time.daily_hours = 1;
+        apply_budget_change(&mut state, &tiny);
+        assert_eq!(state.remaining_seconds, 0);
+    }
+
+    #[test]
+    fn budget_raise_after_expiry_clears_expired() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let mut state = State::fresh(&Config::default(), date);
+        state.remaining_seconds = 0;
+        state.expired = true;
+
+        let mut more = Config::default();
+        more.time.daily_hours = 6;
+        apply_budget_change(&mut state, &more);
+        assert_eq!(state.remaining_seconds, 3600);
+        assert!(!state.expired);
+    }
+
+    #[test]
+    fn earliest_start_countdown_clears_when_unset() {
+        // B5: a stale countdown must not survive the setting being removed.
+        let date = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let mut state = State::fresh(&Config::default(), date);
+        state.start_remaining_seconds = 500;
+        apply_earliest_start_change(&mut state, &Config::default());
+        assert_eq!(state.start_remaining_seconds, 0);
+    }
+
+    #[test]
+    fn earliest_start_countdown_clears_once_passed() {
+        let mut config = Config::default();
+        config.time.earliest_start = Some("00:00".to_string());
+        let yesterday = Local::now().date_naive().pred_opt().unwrap();
+        let mut state = State::fresh(&Config::default(), yesterday);
+        state.start_remaining_seconds = 500;
+        apply_earliest_start_change(&mut state, &config);
+        assert_eq!(state.start_remaining_seconds, 0);
     }
 
     #[test]
@@ -1446,7 +902,7 @@ mod tests {
         // A config written by an early version: no version, no lock floor /
         // recovery keys, no stint section at all.
         let old = "[time]\ndaily_hours = 3\ndaily_minutes = 30\n\n[lock]\ngrace_seconds = 30\n";
-        let config: Config = toml::from_str(old).expect("old config must still parse");
+        let config = Config::from_toml(old).expect("old config must still parse");
 
         assert_eq!(config.time.daily_hours, 3);
         assert_eq!(config.lock.grace_seconds, 30);
@@ -1463,7 +919,7 @@ mod tests {
     fn config_with_unknown_future_keys_is_ignored() {
         // A config from a newer version with keys this binary doesn't know.
         let future = "version = 99\n[lock]\ngrace_seconds = 10\nsome_future_key = 7\n";
-        let config: Config = toml::from_str(future).expect("unknown keys must be ignored");
+        let config = Config::from_toml(future).expect("unknown keys must be ignored");
         assert_eq!(config.lock.grace_seconds, 10);
     }
 
@@ -1567,7 +1023,7 @@ mod tests {
     #[test]
     fn config_with_earliest_start_loads_from_toml() {
         let toml_str = "[time]\ndaily_hours = 4\nearliest_start = \"09:00\"\n";
-        let config: Config = toml::from_str(toml_str).expect("should parse");
+        let config = Config::from_toml(toml_str).expect("should parse");
         assert_eq!(config.time.daily_hours, 4);
         assert_eq!(config.time.earliest_start, Some("09:00".to_string()));
         assert_eq!(config.earliest_start_seconds(), Some(9 * 3600));
@@ -1576,7 +1032,7 @@ mod tests {
     #[test]
     fn config_without_earliest_start_is_disabled() {
         let toml_str = "[time]\ndaily_hours = 4\n";
-        let config: Config = toml::from_str(toml_str).expect("should parse");
+        let config = Config::from_toml(toml_str).expect("should parse");
         assert_eq!(config.time.earliest_start, None);
         assert_eq!(config.earliest_start_seconds(), None);
     }
