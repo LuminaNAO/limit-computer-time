@@ -1,6 +1,6 @@
 [package]
 name = "lct-common"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2021"
 description = "Config, state, password, policy and desktop helpers shared by the Limit Computer Time binaries"
 license = "AGPL-3.0-or-later"
