@@ -238,6 +238,15 @@ mod tests {
     /// Tests that read `LCT_PASSWORD` must not run while another sets it.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Hold the lock and start with neither password variable set, whatever
+    /// the environment the tests were started from.
+    fn clean_env() -> std::sync::MutexGuard<'static, ()> {
+        let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var(PASSWORD_ENV);
+        std::env::remove_var(NEW_PASSWORD_ENV);
+        guard
+    }
+
     struct Scripted(Vec<&'static str>, u32);
 
     impl Prompt for Scripted {
@@ -281,7 +290,7 @@ mod tests {
 
     #[test]
     fn unreadable_password_file_fails_closed() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = clean_env();
         let (_dir, path) = setup("pw-unreadable");
         // A directory where the file should be: exists but cannot be read.
         fs::create_dir_all(&path).unwrap();
@@ -300,7 +309,7 @@ mod tests {
 
     #[test]
     fn no_password_means_no_prompt() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = clean_env();
         let (_dir, path) = setup("pw-none");
         let mut prompt = Scripted(vec![], 0);
         authorize(&path, None, &mut prompt).unwrap();
@@ -310,7 +319,7 @@ mod tests {
 
     #[test]
     fn supplied_password_is_checked_once() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = clean_env();
         let (_dir, path) = setup("pw-supplied");
         write(&path, "right").unwrap();
         let mut prompt = Scripted(vec!["right"], 0);
@@ -322,7 +331,7 @@ mod tests {
 
     #[test]
     fn env_password_is_used_when_no_flag() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = clean_env();
         let (_dir, path) = setup("pw-env");
         write(&path, "fromenv").unwrap();
         let mut prompt = Scripted(vec![], 0);
@@ -340,7 +349,7 @@ mod tests {
 
     #[test]
     fn prompt_allows_three_tries() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = clean_env();
         let (_dir, path) = setup("pw-tries");
         write(&path, "pw").unwrap();
 
@@ -356,7 +365,7 @@ mod tests {
 
     #[test]
     fn no_terminal_and_no_flag_says_how_to_pass_it() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = clean_env();
         let (_dir, path) = setup("pw-notty");
         write(&path, "pw").unwrap();
         let err = authorize(&path, None, &mut Scripted(vec![], 0)).unwrap_err();
@@ -365,7 +374,7 @@ mod tests {
 
     #[test]
     fn set_asks_for_current_before_changing() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = clean_env();
         let (_dir, path) = setup("pw-set");
         // First set: no current password needed.
         set(&path, None, None, &mut Scripted(vec!["one", "one"], 0)).unwrap();
@@ -387,7 +396,7 @@ mod tests {
 
     #[test]
     fn unset_needs_the_current_password() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = clean_env();
         let (_dir, path) = setup("pw-unset");
         assert!(!unset(&path, None, &mut Scripted(vec![], 0)).unwrap());
         write(&path, "pw").unwrap();
@@ -399,7 +408,7 @@ mod tests {
 
     #[test]
     fn new_password_must_match_twice() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = clean_env();
         assert_eq!(
             new_password(None, &mut Scripted(vec!["x1", "x1"], 0)).unwrap(),
             "x1"
