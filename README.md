@@ -12,8 +12,9 @@ License: AGPL-3.0-or-later.
 
 - `lct`: the user service daemon. Owns the timer, state persistence, lock detection, audio cues, and relock grace policy.
 - `timer-overlay`: a GTK layer-shell overlay that reads daemon state from disk and renders the countdown.
-- `limit-computer-time-tui`: an SSH-friendly terminal configurator and installer for the per-user systemd service, Plasma/XDG autostart entries, optional KDE lock-screen timer integration, and the browser pause gate.
+- `limit-computer-time-tui`: an SSH-friendly terminal configurator and installer for the per-user systemd service, Plasma/XDG autostart entries, optional KDE lock-screen timer integration, the browser pause gate, the parent password and the YouTube block.
 - `browser-gate`: pauses and resumes web browsers for a restricted account by rewriting user-level `.desktop` launchers (no root). Driven from the TUI and, when configured, automatically by the daemon.
+- `lct-common`: library shared by the three binaries above (config and state files, password, YouTube policies, lock/sound/speech helpers).
 
 ## Build
 
@@ -23,13 +24,14 @@ System packages needed on Arch/CachyOS:
 sudo pacman -S rust gtk3 gtk-layer-shell
 ```
 
-Optional runtime packages (LCT degrades gracefully without them):
+Runtime packages (LCT degrades gracefully without the optional ones):
 
-- `pipewire-alsa` or `pulseaudio-alsa` — alarm sound playback via `pw-play` / `paplay`
-- `libcanberra` — alarm sound fallback via `canberra-gtk-play`
-- `qdbusqt6` — KDE Plasma screen lock integration (primary)
-- `qdbusqt5` — KDE Plasma screen lock fallback
-- `logind` — session lock detection fallback
+- `qt6-tools` (`qdbus6`): KDE Plasma screen lock and lock detection (required)
+- `pipewire` (`pw-play`) or `libpulse` (`paplay`): alarm sound playback
+- `libcanberra` (`canberra-gtk-play`): alarm sound fallback
+- `espeak-ng` or `speech-dispatcher` (`spd-say`): spoken time-remaining alerts
+- `zenity`: notice shown when a paused browser is clicked
+- `systemd` (`loginctl`): lock fallback and lock detection fallback
 
 The overlay currently targets the installed GTK3 layer-shell stack (`gtk-layer-shell`). When CachyOS ships GTK4 layer-shell by default, the overlay can move to `gtk4-layer-shell`.
 
@@ -41,8 +43,82 @@ For local development:
 
 ```bash
 cargo check --workspace
+cargo test -p lct -p lct-common -p limit-computer-time-tui -p browser-gate
 cargo run -p limit-computer-time-tui
 ```
+
+`timer-overlay` needs `gtk-layer-shell` to build; the other crates do not.
+
+## Parent password
+
+A parent password stops a child from loosening the limits through the LCT
+tools. It is stored in plain text in `~/.config/lct/password` (mode 0600):
+there is no hashing or encryption, because the aim is to stop a young child
+at a terminal, not an attacker.
+
+```bash
+limit-computer-time-tui --set-password     # set, or change (asks for the current one first)
+limit-computer-time-tui --unset-password   # remove (asks for the current one first)
+```
+
+With no password set, everything works as before. With a password set:
+
+- the TUI asks for it before showing any menu (hidden input, 3 tries, exit
+  code 1 when wrong);
+- these commands ask for it: `browser-gate on` / `enable` / `allow`,
+  `browser-gate toggle`, `browser-gate off N` while browsers are already
+  paused (a timed pause would replace a longer one), and
+  `limit-computer-time-tui --unblock-youtube`;
+- read-only and tightening commands stay open: `browser-gate status`,
+  `browser-gate off`, `browser-gate test`, `--youtube-status`,
+  `--block-youtube`.
+
+Everything else that loosens limits (budget, breaks, stint, grace, service
+stop/uninstall, browser lock settings, password change) is in the TUI menu,
+which is behind the password as a whole.
+
+For scripts and agents, pass the password without a prompt:
+
+```bash
+limit-computer-time-tui --password 'pw' --unblock-youtube
+LCT_PASSWORD='pw' browser-gate on
+limit-computer-time-tui --set-password --password 'old' --new-password 'new'
+LCT_PASSWORD='old' LCT_NEW_PASSWORD='new' limit-computer-time-tui --set-password
+```
+
+A password given by flag or environment is checked once, with no retry.
+Under `sudo`, the password file of the user who ran `sudo` is used.
+
+The files live in the child's own home, so a child who knows how to edit or
+delete them, or stop the user service, can still get around LCT.
+
+## Block YouTube
+
+```bash
+sudo limit-computer-time-tui --block-youtube
+sudo limit-computer-time-tui --unblock-youtube    # asks for the password
+limit-computer-time-tui --youtube-status
+```
+
+The TUI menu has the same toggle (`Block/unblock YouTube`); it also needs
+root, so the `sudo` commands above are usually simpler. The block uses system
+browser policies, which a non-root terminal cannot change:
+
+- Firefox: `WebsiteFilter.Block` in `/etc/firefox/policies/policies.json`
+- Chromium: `URLBlocklist` in `/etc/chromium/policies/managed/`
+- Google Chrome: `URLBlocklist` in `/etc/opt/chrome/policies/managed/`
+
+It covers youtube.com and its subdomains (www, m, music), youtu.be and
+youtube-nocookie.com. Existing policy files are merged into, not
+overwritten: in a Chromium-style directory the entries go into the file that
+already has a `URLBlocklist`, otherwise into `lct-youtube.json`. Unblocking
+removes only these entries and deletes files and keys that become empty.
+Restart open browsers to apply a change.
+
+Writing to `/etc` needs root. Without it the command stops with
+"run with sudo"; LCT never calls `sudo` itself. For testing,
+`LCT_POLICY_ROOT=/some/dir` puts the policy files under that directory
+instead of `/`.
 
 ## Browser pause gate
 
@@ -63,12 +139,14 @@ browser-gate off             # pause until resumed
 browser-gate off 45          # pause 45 minutes, auto-resume
 browser-gate off --keep      # pause, leave already-open browsers alone
 browser-gate off --browser firefox --browser chromium
-browser-gate on              # resume
-browser-gate toggle
-browser-gate test            # preview the popup a child sees
+browser-gate on              # resume (password, if set)
+browser-gate toggle          # (password, if set)
+browser-gate test            # preview the notice a child sees
 ```
 
-State and log live in `~/.config/browser-gate/`. Closing running browsers uses a
+Without `--browser`, the browser list is `[browsers].names` from
+`~/.config/lct/config.toml` (default `firefox chromium`). State and log live
+in `~/.config/browser-gate/`. Closing running browsers uses a
 graceful `TERM` (`pkill -x`), so sessions are kept.
 
 ### Browser config
@@ -80,6 +158,7 @@ mode = "off"                 # off | on_expiry | disabled
 names = ["firefox", "chromium"]
 relock_temp_minutes = 0      # resume N minutes after expiry; 0 = stay paused
 pause_on_break = true        # pause during maximum-stint / manual breaks
+quick_minutes = 5            # last value used for "Pause browsers for N minutes"
 ```
 
 Modes:
@@ -108,6 +187,7 @@ version = 1
 [time]
 daily_hours = 5
 daily_minutes = 0
+# earliest_start = "08:00"   # optional; before this time the machine is on break
 
 [reset]
 mode = "midnight"
@@ -136,9 +216,16 @@ mode = "off"
 names = ["firefox", "chromium"]
 relock_temp_minutes = 0
 pause_on_break = true
+quick_minutes = 5
 ```
 
-Config and state files are version-tolerant: a file written by an older release loads cleanly (missing keys fall back to defaults), unknown keys from a newer release are ignored, and the daemon backs up and resets a genuinely incompatible config rather than crashing. On startup the daemon stamps the current `version` and rewrites the file so newly added sections appear after an upgrade.
+Config and state files are version-tolerant: a file written by an older release loads cleanly (missing keys fall back to defaults), unknown keys from a newer release are ignored, and the daemon moves a config that does not parse to `config.toml.bak` and starts from defaults rather than crashing. On startup the daemon stamps the current `version` and rewrites the file so newly added sections appear after an upgrade. Config, state and break-request files are written to a temporary file and renamed into place, so a reader never sees half a file.
+
+Changing the daily budget during the day keeps the time already used: lowering 5h to 4h after 3h of use leaves 1h.
+
+### Earliest start
+
+With `time.earliest_start = "HH:MM"`, the time before that point each day is treated as a break: every unlock gets the relock grace and then the screen locks again, until the start time. The overlay shows the countdown to the start time.
 
 ### Declining grace
 
@@ -190,7 +277,7 @@ systemctl --user enable --now lct.service
 - Persists remaining time to `state.json`.
 - Shows a layer-shell overlay when enabled through the XDG autostart entry.
 - Announces remaining time at each hour boundary, 30 minutes, 15 minutes, and 5 minutes when audio is enabled.
-- Starts an alarm cue after the 5-minute warning and repeats it every 10 seconds until expiry. LCT first tries installed KDE/Freedesktop sound files through `pw-play` or `paplay`, then falls back to `canberra-gtk-play` sound events.
+- Plays an alarm cue every 10 seconds while 5 minutes or less are left (it stops if a parent adds time). LCT first tries installed KDE/Freedesktop sound files through `pw-play` or `paplay`, then falls back to `canberra-gtk-play` sound events.
 - The TUI has separate `Test time alert now` and `Test alarm now` actions so speech and alarm playback can be checked independently.
 - Locks the desktop at zero using KDE ScreenSaver D-Bus, with `loginctl lock-session` as fallback.
 - After expiration, every unlock starts `lock.grace_seconds`; when it reaches zero, LCT locks again.

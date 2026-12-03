@@ -60,9 +60,9 @@ a no-behaviour-change cleanup. The fix column says what was done on
 - `lct`: `write_state(...)?` inside the loop ends the daemon on a write error; systemd restarts it (`Restart=on-failure`). Kept, noted.
 - No other `unwrap`/`expect` outside tests.
 
-## Clippy (before)
+## Clippy
 
-`cargo clippy -p lct -p limit-computer-time-tui -p browser-gate`: unused dependency `serde_json` (browser-gate), manual `div_ceil` (browser-gate), needless borrow (TUI). All fixed.
+Before: `cargo clippy -p lct -p limit-computer-time-tui -p browser-gate` gave unused dependency `serde_json` (browser-gate), manual `div_ceil` (browser-gate) and a needless borrow (TUI). After: no warnings with `--all-targets` on those crates and `lct-common`.
 
 ## README drift
 
@@ -78,5 +78,22 @@ a no-behaviour-change cleanup. The fix column says what was done on
 
 ## Added on this branch
 
-- Plaintext password (`~/.config/lct/password`, mode 0600) gating the TUI launch and every loosening CLI path.
-- YouTube block via system browser policies, merged into existing policy files.
+- Plaintext parent password (`~/.config/lct/password`, mode 0600) with
+  `--set-password` / `--unset-password`, a launch gate on the TUI, and a gate
+  on every loosening command outside the TUI. Coverage:
+
+  | path | loosens? | gated by |
+  |------|----------|----------|
+  | TUI menu (budget, breaks, stint, grace, earliest start, overlay/audio, service start/stop/autostart, lock-screen timer, browser pause/resume/settings, YouTube toggle, password change/remove) | yes | launch gate before any menu |
+  | `limit-computer-time-tui --set-password` / `--unset-password` | yes | current password |
+  | `limit-computer-time-tui --unblock-youtube` | yes | password |
+  | `limit-computer-time-tui --block-youtube`, `--youtube-status`, `--help`, `--version` | no | open |
+  | `browser-gate on` / `enable` / `allow`, `toggle` | yes | password |
+  | `browser-gate off N` while already paused | yes (replaces a longer pause) | password |
+  | `browser-gate off` / `off N` while running, `status`, `test` | no | open |
+  | `browser-gate _tick` (internal) | only after a parent-set deadline | open, see known limits |
+  | `browser-gate _clicked` (internal) | launches only while the gate state is "on" | open |
+  | `lct` daemon | no command line | n/a |
+
+- YouTube block via system browser policies, merged into existing policy
+  files; unblock is password-gated.
