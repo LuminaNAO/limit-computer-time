@@ -87,14 +87,10 @@ fn main() {
         run_standalone_timer(&label, args.mode, args.duration);
     }
 
-    // Make the overlay click-through: pointer events pass through to whatever
-    // is underneath (e.g. a button sitting beneath the timer). Applied on
-    // realize, and again after show_all in case the window is already realized.
-    window.connect_realize(set_empty_input_region);
+    make_click_through(&window);
 
     window.add(&label);
     window.show_all();
-    set_empty_input_region(&window);
     eprintln!("timer-overlay running at {}", args.position);
 
     window.connect_delete_event(|_, _: &gdk::Event| {
@@ -105,14 +101,31 @@ fn main() {
     gtk::main();
 }
 
-fn set_empty_input_region(window: &Window) {
-    // An empty input region tells the compositor the surface accepts no pointer
-    // input, so clicks fall through to the window/button beneath it. On Wayland,
-    // GDK maps this to wl_surface.set_input_region with an empty region.
-    if let Some(gdk_window) = window.window() {
-        let empty = gtk::cairo::Region::create();
-        gdk_window.input_shape_combine_region(&empty, 0, 0);
+/// Let every click and scroll fall through to whatever is under the overlay.
+///
+/// An empty input region does that on Wayland, but GDK sends it to the
+/// compositor only when it changes, on the next commit of the current
+/// `wl_surface`. gtk-layer-shell remaps the window (hide + show) whenever a
+/// monitor is added or removed, and GDK destroys the `wl_surface` on hide and
+/// creates a fresh one on show. The fresh surface starts with the default
+/// input region, which takes all input, and GDK does not resend the empty one
+/// because, from its point of view, nothing changed. So the region is set
+/// again on every map. It is also set again whenever the size changes (the
+/// countdown text changing width), so no resize path can leave a stale shape.
+fn make_click_through(window: &Window) {
+    fn apply(window: &Window) {
+        window.input_shape_combine_region(Some(&gtk::cairo::Region::create()));
     }
+    // Stored on the widget, so GTK also applies it on every (re)realize.
+    apply(window);
+    window.connect_map(apply);
+    let last_size = std::cell::Cell::new((0, 0));
+    window.connect_size_allocate(move |window, allocation| {
+        let size = (allocation.width(), allocation.height());
+        if last_size.replace(size) != size {
+            apply(window);
+        }
+    });
 }
 
 fn set_position(window: &Window, position: &str) {

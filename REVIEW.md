@@ -28,6 +28,58 @@ a no-behaviour-change cleanup. The fix column says what was done on
 | B11 | browser-gate | `--browser` with no value is silently ignored. | Usage error. |
 | B12 | TUI | Any failing menu action (for example "Pause browsers now" with no browser installed, or a systemctl error) ends the whole TUI with an error. | The error is printed and the menu comes back. |
 | B13 | TUI | Every command-line argument is silently ignored, so a typo such as `--hepl` opens the menu. | Unknown arguments are an error; `--help` and `--version` added. |
+| B14 | timer-overlay | The overlay takes clicks and scrolls again after gtk-layer-shell re-creates its surface (monitor added/removed). Details below. | Widget-level empty input shape, re-applied on every map and size change; compositor test. |
+
+### B14: the overlay blocks clicks after its surface is re-created (round 2)
+
+Symptom: on KDE Plasma Wayland the countdown overlay can stop letting clicks
+and scrolls through to the window under it, although `timer-overlay` set an
+empty input region (efe383e).
+
+Cause, read from the GTK 3.24.52 and gtk-layer-shell 0.10.1 sources and
+reproduced with the real overlay in headless sway 1.12, and with a minimal
+GTK layer-shell window doing the same calls in KWin 6.8
+(`kwin_wayland --virtual`, clicks through `org_kde_kwin_fake_input`):
+
+1. The overlay called `gdk_window_input_shape_combine_region(empty)` on the
+   GdkWindow directly, once on realize and once after `show_all`.
+2. GDK's Wayland backend only stores that region and marks it dirty; it is
+   sent with `wl_surface.set_input_region` on the next commit of the
+   *current* `wl_surface`, and then not again.
+3. gtk-layer-shell remaps the window (`gtk_widget_hide` + `gtk_widget_show`)
+   whenever a monitor is added or removed (`monitor-added`/`monitor-removed`
+   on the display, and on namespace/monitor changes). Hide destroys the
+   `wl_surface` (`gdk_wayland_window_hide_surface`), show creates a new one.
+   The window stays realized, so the realize handler does not run again.
+4. A new `wl_surface` starts with the default input region, which is
+   infinite. GDK still holds the empty region but it is no longer dirty, so
+   it is never sent for the new surface. From then on the overlay takes every
+   click and scroll on its area until it is restarted.
+
+Monitor hot-plug, a screen turning off and on, docking, or KScreen
+re-applying a layout all trigger this on a real Plasma desktop. Ruled out:
+size changes when the countdown text gets wider (a width change keeps the
+same `wl_surface`; tested), GTK re-applying a widget-level shape (the overlay
+is not client-decorated, so GTK sets no CSD input shape), RGBA/app-paintable
+and the layer-shell margins (they do not change the input region; the empty
+region covers the whole surface either way). At start the overlay was
+already click-through: all four positions in sway, bottom-right in KWin.
+
+Fix: the empty region is set with the widget-level
+`gtk_widget_input_shape_combine_region`, which GTK stores on the widget and
+re-applies on every realize, and is set again on every `map` (a new
+`wl_surface` gets it before its first commit) and on every size change.
+Keyboard mode stays `None`, the layer stays `Overlay`; only input passes
+through.
+
+Test: `timer-overlay/tests/click_through.rs` (ignored by default, needs
+`sway`, `swaymsg`, `grim`). It starts a private headless sway, puts a
+click-logging window under the overlay, drives a wlr virtual pointer, and in
+each of the four positions checks click and scroll at start, after the text
+widens, on the newly covered area, after the surface is re-created by adding
+and unplugging an output, and after a resize on the new surface. It also
+checks the overlay is still drawn. It fails on 69bacbd ("after the surface
+was re-created") and passes on the fix.
 
 ## Dead code, duplication, over-engineering
 
@@ -74,7 +126,7 @@ Before: `cargo clippy -p lct -p limit-computer-time-tui -p browser-gate` gave un
 
 - The config, state and password files live in the child's own home and are writable by the child. A child who edits them, deletes the browser override files, or runs `systemctl --user stop lct.service` gets around the limits. The password guards the LCT tools, not the files.
 - `browser-gate _tick` is ungated: it only resumes once a deadline a parent set has passed.
-- `timer-overlay` keeps its own small state reader. It needs `gtk-layer-shell`, which is not installed on the review box, so it was not rebuilt here; only its version was bumped.
+- `timer-overlay` keeps its own small state reader (it has no other dependency on the shared crate).
 
 ## Added on this branch
 

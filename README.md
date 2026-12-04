@@ -49,6 +49,16 @@ cargo run -p limit-computer-time-tui
 
 `timer-overlay` needs `gtk-layer-shell` to build; the other crates do not.
 
+The overlay's click-through test runs the real overlay in a private headless
+sway, so it needs `sway`, `swaymsg` and `grim` and is ignored by default:
+
+```bash
+cargo test -p timer-overlay --test click_through -- --ignored --test-threads=1
+```
+
+It touches nothing outside its temp directory and does not need a desktop
+session.
+
 ## Parent password
 
 A parent password stops a child from loosening the limits through the LCT
@@ -303,7 +313,10 @@ qdbus6 org.freedesktop.ScreenSaver /ScreenSaver org.freedesktop.ScreenSaver.GetA
 
 ## Overlay
 
-The overlay is intentionally display-only. It accepts:
+The overlay is display-only and click-through: every click and scroll on it
+goes to the window underneath, in every position, also after the countdown
+text changes width and after the overlay is re-created (for example when a
+monitor is added or removed). It never takes keyboard focus. It accepts:
 
 ```bash
 timer-overlay --state-file ~/.config/lct/state.json --position bottom-right
