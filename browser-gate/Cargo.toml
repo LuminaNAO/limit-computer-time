@@ -1,6 +1,6 @@
 [package]
 name = "browser-gate"
-version = "4.0.0"
+version = "5.0.0"
 edition = "2021"
 description = "Pause/resume web browsers for a restricted account (browser-gate)"
 license = "AGPL-3.0-or-later"

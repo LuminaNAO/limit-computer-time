@@ -137,9 +137,13 @@ Before: `cargo clippy -p lct -p limit-computer-time-tui -p browser-gate` gave un
   | path | loosens? | gated by |
   |------|----------|----------|
   | TUI menu (budget, breaks, stint, grace, earliest start, overlay/audio, service start/stop/autostart, lock-screen timer, browser pause/resume/settings, YouTube toggle, password change/remove) | yes | launch gate before any menu |
+  | TUI menu: Cancel break, Add extra time today, Reset today's usage | yes | launch gate, and the daemon re-checks the password carried in the request |
   | `limit-computer-time-tui --set-password` / `--unset-password` | yes | current password |
   | `limit-computer-time-tui --unblock-youtube` | yes | password |
-  | `limit-computer-time-tui --block-youtube`, `--youtube-status`, `--help`, `--version` | no | open |
+  | `limit-computer-time-tui --cancel-break`, `--add-minutes N`, `--reset-today` | yes | password in the TUI, then re-checked by the daemon |
+  | request file written by hand into `~/.config/lct/requests/` (cancel break, add minutes, reset today) | yes | the daemon checks its password against the password file; refused without it |
+  | `limit-computer-time-tui --break N`, Have a break now, a hand-written break request | no (only tightens) | open |
+  | `limit-computer-time-tui --block-youtube`, `--youtube-status`, `--status`, `--help`, `--version` | no | open |
   | `browser-gate on` / `enable` / `allow`, `toggle` | yes | password |
   | `browser-gate off N` while already paused | yes (replaces a longer pause) | password |
   | `browser-gate off` / `off N` while running, `status`, `test` | no | open |
@@ -149,3 +153,32 @@ Before: `cargo clippy -p lct -p limit-computer-time-tui -p browser-gate` gave un
 
 - YouTube block via system browser policies, merged into existing policy
   files; unblock is password-gated.
+
+## Added on `menus` (v5)
+
+- The TUI's 28 flat menu entries are grouped: a short top level (Have a
+  break now, Cancel break, seven groups, Exit) with a status line above it.
+  One table (`MENU`) holds every label and handler and is the only dispatch;
+  tests check that each of the 31 actions appears exactly once, the top
+  level has at most 10 entries, and every group ends in Back.
+- Three new daemon-applied actions: Cancel break, Add extra time today,
+  Reset today's usage. The TUI and the command line (`--cancel-break`,
+  `--add-minutes N`, `--reset-today`, plus `--break N` and `--status`) send
+  the same request; the daemon is still the only writer of `state.json`.
+- `break-request.json` is replaced by a request directory
+  (`~/.config/lct/requests/`, one 0600 file per request). The daemon claims
+  each file by rename, applies it, and records the outcome by id in
+  `state.json`; the client waits for that outcome and withdraws an
+  unanswered request, so a request never lands late. Requests from an
+  earlier day or older than a minute are ignored, so extra time cannot carry
+  past midnight.
+- Extra time is `state.extra_seconds`. Used time is budget + extra -
+  remaining, so a budget edit later in the day keeps the extra time, and
+  midnight starts a fresh state with no extra.
+- Loosening requests carry the password; the daemon re-checks it against
+  the password file (an unreadable file fails closed). `password::authorize`
+  now returns an `Authorized` token and `request::send` refuses a loosening
+  request without one.
+
+Known limit (same as before): the child owns the password file, so a child
+who can edit files can still get round this.

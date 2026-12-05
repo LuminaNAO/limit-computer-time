@@ -9,7 +9,8 @@ pub struct Paths {
     pub config_dir: PathBuf,
     pub config: PathBuf,
     pub state: PathBuf,
-    pub break_request: PathBuf,
+    /// Requests to the daemon, one JSON file each (see `request`).
+    pub requests: PathBuf,
     pub instance_lock: PathBuf,
     pub overlay_pid: PathBuf,
     pub password: PathBuf,
@@ -28,7 +29,7 @@ impl Paths {
             home: home.to_path_buf(),
             config: config_dir.join("config.toml"),
             state: config_dir.join("state.json"),
-            break_request: config_dir.join("break-request.json"),
+            requests: config_dir.join("requests"),
             instance_lock: config_dir.join("lct.lock"),
             overlay_pid: config_dir.join("overlay.pid"),
             password: config_dir.join("password"),

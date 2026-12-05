@@ -1,6 +1,6 @@
 [package]
 name = "timer-overlay"
-version = "4.0.0"
+version = "5.0.0"
 edition = "2021"
 description = "Layer-shell countdown overlay for Limit Computer Time"
 license = "AGPL-3.0-or-later"

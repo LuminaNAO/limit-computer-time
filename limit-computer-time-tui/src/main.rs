@@ -10,9 +10,10 @@ use dialoguer::{Confirm, FuzzySelect, Input, Select};
 
 use lct_common::config::{parse_hhmm, BrowserConfig, Config, MAX_DAILY_MINUTES};
 use lct_common::desktop::{find_binary, lock_screen, play_alarm, speak, which};
-use lct_common::password::{self, TerminalPrompt};
+use lct_common::password::{self, Authorized, TerminalPrompt};
 use lct_common::paths::Paths;
-use lct_common::state::{format_hms, state_is_stale, BreakRequest, State};
+use lct_common::request::{self, RequestKind, RequestOutcome};
+use lct_common::state::{format_hms, state_is_stale, State};
 use lct_common::youtube::{self, PolicyPaths};
 
 const SERVICE_NAME: &str = "lct.service";
@@ -30,13 +31,27 @@ limit-computer-time-tui: configure Limit Computer Time
   limit-computer-time-tui --block-youtube     block YouTube in Firefox/Chromium/Chrome (needs sudo)
   limit-computer-time-tui --unblock-youtube   remove that block (needs sudo and the password)
   limit-computer-time-tui --youtube-status    show whether YouTube is blocked
+  limit-computer-time-tui --status            time left today, break, browsers
+  limit-computer-time-tui --break MINUTES     have a break now
+  limit-computer-time-tui --cancel-break      end the running break, start a fresh stint (password)
+  limit-computer-time-tui --add-minutes N     add N minutes to today only (password)
+  limit-computer-time-tui --reset-today       today's used time back to 0 (password)
   limit-computer-time-tui --version
 
 Options:
   --password PW       the current password, for scripts (or set LCT_PASSWORD)
   --new-password PW   the new password for --set-password (or set LCT_NEW_PASSWORD)
+  --json              machine-readable output for --status and the daemon
+                      commands (--break, --cancel-break, --add-minutes,
+                      --reset-today)
 
-Without --password a terminal prompt asks for it, with input hidden.";
+Without --password a terminal prompt asks for it, with input hidden.
+--break, --cancel-break, --add-minutes and --reset-today are applied by the
+running lct daemon. Exit code 0: done; 2: the daemon declined (for example no break is
+running); 1: error, wrong password, or the daemon is not running.";
+
+/// Exit code when the daemon answered but declined the request.
+const EXIT_DECLINED: i32 = 2;
 
 static PATHS: OnceLock<Paths> = OnceLock::new();
 
@@ -52,6 +67,9 @@ enum Cmd {
     BlockYoutube,
     UnblockYoutube,
     YoutubeStatus,
+    Status,
+    /// A request applied by the daemon (cancel break, add minutes, reset).
+    Daemon(RequestKind),
     Help,
     Version,
 }
@@ -61,6 +79,7 @@ struct Cli {
     command: Cmd,
     password: Option<String>,
     new_password: Option<String>,
+    json: bool,
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli> {
@@ -68,6 +87,7 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
         command: Cmd::Menu,
         password: None,
         new_password: None,
+        json: false,
     };
     let set_command = |cli: &mut Cli, command: Cmd| -> Result<()> {
         if cli.command != Cmd::Menu {
@@ -97,6 +117,18 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
             "--block-youtube" => set_command(&mut cli, Cmd::BlockYoutube)?,
             "--unblock-youtube" => set_command(&mut cli, Cmd::UnblockYoutube)?,
             "--youtube-status" => set_command(&mut cli, Cmd::YoutubeStatus)?,
+            "--status" => set_command(&mut cli, Cmd::Status)?,
+            "--cancel-break" => set_command(&mut cli, Cmd::Daemon(RequestKind::CancelBreak))?,
+            "--reset-today" => set_command(&mut cli, Cmd::Daemon(RequestKind::ResetToday))?,
+            "--add-minutes" => {
+                let minutes = parse_minutes(&value("--add-minutes")?)?;
+                set_command(&mut cli, Cmd::Daemon(RequestKind::AddMinutes { minutes }))?
+            }
+            "--break" => {
+                let minutes = parse_minutes(&value("--break")?)?;
+                set_command(&mut cli, Cmd::Daemon(RequestKind::Break { minutes }))?
+            }
+            "--json" => cli.json = true,
             "-h" | "--help" => set_command(&mut cli, Cmd::Help)?,
             "-V" | "--version" => set_command(&mut cli, Cmd::Version)?,
             other => bail!("unknown argument: {other} (see --help)"),
@@ -105,27 +137,43 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
     if cli.new_password.is_some() && cli.command != Cmd::SetPassword {
         bail!("--new-password only goes with --set-password");
     }
+    if cli.json && !matches!(cli.command, Cmd::Status | Cmd::Daemon(_)) {
+        bail!("--json only goes with --status and the daemon commands (see --help)");
+    }
     Ok(cli)
+}
+
+/// Minutes for a break or extra time: a whole number from 1 to 24 hours.
+fn parse_minutes(raw: &str) -> Result<u64> {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|m| (1..=MAX_DAILY_MINUTES).contains(m))
+        .with_context(|| format!("minutes must be a whole number from 1 to {MAX_DAILY_MINUTES}, not {raw:?}"))
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(e) = run(&args) {
-        eprintln!("Error: {e:#}");
-        std::process::exit(1);
+    match run(&args) {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            std::process::exit(1);
+        }
     }
 }
 
-fn run(args: &[String]) -> Result<()> {
+/// Runs one command; returns the exit code.
+fn run(args: &[String]) -> Result<i32> {
     let cli = parse_cli(args)?;
     match cli.command {
         Cmd::Help => {
             println!("{USAGE}");
-            return Ok(());
+            return Ok(0);
         }
         Cmd::Version => {
             println!("limit-computer-time-tui v{}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
+            return Ok(0);
         }
         _ => {}
     }
@@ -163,13 +211,103 @@ fn run(args: &[String]) -> Result<()> {
         Cmd::YoutubeStatus => {
             println!("YouTube: {}", youtube::status(&PolicyPaths::system()).as_str());
         }
+        Cmd::Status => print_status(cli.json)?,
+        Cmd::Daemon(action) => {
+            // A break only tightens; everything else needs the password.
+            let auth = if action.loosens() {
+                Some(password::authorize(password_file, supplied, &mut prompt)?)
+            } else {
+                None
+            };
+            let outcome = request::send(paths(), action, auth.as_ref())?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&outcome)?);
+            } else if outcome.applied {
+                println!("{}", outcome.message);
+            } else {
+                eprintln!("{}", outcome.message);
+            }
+            if !outcome.applied {
+                return Ok(EXIT_DECLINED);
+            }
+        }
         Cmd::Menu => {
-            password::authorize(password_file, supplied, &mut prompt)?;
-            menu()?;
+            let auth = password::authorize(password_file, supplied, &mut prompt)?;
+            menu(auth)?;
         }
         Cmd::Help | Cmd::Version => unreachable!("handled above"),
     }
+    Ok(0)
+}
+
+/// `--status`: the same line the menu shows, or JSON.
+fn print_status(json: bool) -> Result<()> {
+    let cfg = load_config();
+    let state = State::load(&paths().state);
+    let running = state.is_some() && !state_is_stale(&paths().state);
+    let browsers = gate_status(&cfg.browsers);
+    if json {
+        let value = match state.filter(|_| running) {
+            Some(st) => serde_json::json!({
+                "daemon_running": true,
+                "date": st.date,
+                "daily_budget_seconds": st.daily_budget_seconds,
+                "extra_seconds": st.extra_seconds,
+                "used_seconds": st.used_seconds(),
+                "remaining_seconds": st.remaining_seconds,
+                "expired": st.expired,
+                "on_break": st.on_break,
+                "break_remaining_seconds": st.break_remaining_seconds,
+                "stint_enabled": st.stint_enabled,
+                "stint_remaining_seconds": st.stint_remaining_seconds,
+                "start_remaining_seconds": st.start_remaining_seconds,
+                "locked": st.locked,
+                "browsers_paused": browsers.is_locked(),
+                "message": st.message,
+            }),
+            None => serde_json::json!({
+                "daemon_running": false,
+                "browsers_paused": browsers.is_locked(),
+            }),
+        };
+        println!("{value}");
+    } else {
+        println!("{}", status_line(state.as_ref(), running, &browsers.summary()));
+    }
     Ok(())
+}
+
+/// One line: time left today, break or not, browsers paused or not.
+fn status_line(state: Option<&State>, running: bool, browsers: &str) -> String {
+    let today = match state {
+        Some(_) if !running => "daemon not running".to_string(),
+        None => "daemon not running".to_string(),
+        Some(st) => {
+            let mut today = if st.expired {
+                "time expired".to_string()
+            } else {
+                format!("{} left today", format_hms(st.remaining_seconds))
+            };
+            if st.extra_seconds > 0 {
+                today.push_str(&format!(" (incl. {} extra)", format_seconds(st.extra_seconds)));
+            }
+            if st.on_break {
+                today.push_str(&format!(
+                    " | on break, {} to go",
+                    format_hms(st.break_remaining_seconds)
+                ));
+            } else if st.start_remaining_seconds > 0 {
+                today.push_str(&format!(
+                    " | before start time, {} to go",
+                    format_hms(st.start_remaining_seconds)
+                ));
+            } else {
+                today.push_str(" | no break");
+            }
+            today
+        }
+    };
+    format!("Status: {today} | {browsers}")
 }
 
 /// A password file written under sudo belongs to root; hand it (and the
@@ -212,42 +350,118 @@ fn sudo_hint(err: anyhow::Error) -> anyhow::Error {
     }
 }
 
-type Action = fn(&mut Config) -> Result<()>;
+/// What a menu action works on: the config as it is on disk now, and the
+/// proof that the password was given when the menu opened.
+struct Session {
+    cfg: Config,
+    auth: Authorized,
+}
+
+type Action = fn(&mut Session) -> Result<()>;
+
+/// One menu entry: an action, or a submenu of actions. Submenus get a "Back"
+/// entry and the top level an "Exit" entry when shown.
+enum Item {
+    Action(&'static str, Action),
+    Group(&'static str, &'static [Item]),
+}
+
+impl Item {
+    fn label(&self) -> &'static str {
+        match self {
+            Item::Action(label, _) | Item::Group(label, _) => label,
+        }
+    }
+}
+
+const BACK: &str = "Back";
+const EXIT: &str = "Exit";
 
 /// The menu, in display order. Labels and handlers live side by side so they
-/// cannot drift apart.
-const MENU: &[(&str, Action)] = &[
-    ("Have a break now", |_| have_break_now()),
-    ("Set daily time budget", set_daily_budget),
-    ("Set earliest start time", set_earliest_start),
-    ("Set overlay position", set_overlay_position),
-    ("Enable/disable overlay", toggle_overlay),
-    ("Enable/disable audio cues", toggle_audio),
-    ("Test time alert now", |_| test_time_alert()),
-    ("Test alarm now", |_| test_alarm()),
-    ("Test lock now", |_| test_lock()),
-    ("Install/update lock screen timer", |_| install_lock_screen_timer()),
-    ("Remove lock screen timer", |_| remove_lock_screen_timer()),
-    ("Set expired unlock grace period", set_grace_period),
-    ("Enable/disable declining grace", toggle_declining_grace),
-    ("Set declining grace limits", set_declining_grace_limits),
-    ("Enable/disable maximum stint mode", toggle_stint),
-    ("Set maximum stint and minimum break", set_stint_limits),
-    ("Enable/disable autostart service", |_| toggle_autostart()),
-    ("Start service now", |_| start_service()),
-    ("Stop service now", |_| stop_service()),
-    ("Pause browsers now", pause_browsers_now),
-    ("Pause browsers for N minutes", pause_browsers_for),
-    ("Enable browsers now", enable_browsers_now),
-    ("Enable/disable browser lock", toggle_browser_lock),
-    ("Set browser lock behaviour", set_browser_behaviour),
-    ("Set browser list", set_browser_list),
-    ("Block/unblock YouTube", |_| toggle_youtube()),
-    ("Set/change password", |_| set_password_from_menu()),
-    ("Remove password", |_| unset_password_from_menu()),
+/// cannot drift apart, and this table is the only dispatch.
+const MENU: &[Item] = &[
+    Item::Action("Have a break now", |_| have_break_now()),
+    Item::Action("Cancel break", cancel_break),
+    Item::Group(
+        "Limits",
+        &[
+            Item::Action("Set daily time budget", |s| set_daily_budget(&mut s.cfg)),
+            Item::Action("Add extra time today", add_extra_time),
+            Item::Action("Reset today's usage", reset_today),
+            Item::Action("Set earliest start time", |s| set_earliest_start(&mut s.cfg)),
+        ],
+    ),
+    Item::Group(
+        "Unlock grace period and maximum stint settings",
+        &[
+            Item::Action("Set expired unlock grace period", |s| set_grace_period(&mut s.cfg)),
+            Item::Action("Enable/disable declining grace", |s| toggle_declining_grace(&mut s.cfg)),
+            Item::Action("Set declining grace limits", |s| set_declining_grace_limits(&mut s.cfg)),
+            Item::Action("Enable/disable maximum stint mode", |s| toggle_stint(&mut s.cfg)),
+            Item::Action("Set maximum stint and minimum break", |s| set_stint_limits(&mut s.cfg)),
+        ],
+    ),
+    Item::Group(
+        "Browsers",
+        &[
+            Item::Action("Pause browsers now", |s| pause_browsers_now(&mut s.cfg)),
+            Item::Action("Pause browsers for N minutes", |s| pause_browsers_for(&mut s.cfg)),
+            Item::Action("Enable browsers now", |s| enable_browsers_now(&mut s.cfg)),
+            Item::Action("Enable/disable browser lock", |s| toggle_browser_lock(&mut s.cfg)),
+            Item::Action("Set browser lock behaviour", |s| set_browser_behaviour(&mut s.cfg)),
+            Item::Action("Set browser list", |s| set_browser_list(&mut s.cfg)),
+            Item::Action("Block/unblock YouTube", |_| toggle_youtube()),
+        ],
+    ),
+    Item::Group(
+        "Overlay and sound",
+        &[
+            Item::Action("Set overlay position", |s| set_overlay_position(&mut s.cfg)),
+            Item::Action("Enable/disable overlay", |s| toggle_overlay(&mut s.cfg)),
+            Item::Action("Enable/disable audio cues", |s| toggle_audio(&mut s.cfg)),
+            Item::Action("Install/update lock screen timer", |_| install_lock_screen_timer()),
+            Item::Action("Remove lock screen timer", |_| remove_lock_screen_timer()),
+        ],
+    ),
+    Item::Group(
+        "Tests",
+        &[
+            Item::Action("Test time alert now", |_| test_time_alert()),
+            Item::Action("Test alarm now", |_| test_alarm()),
+            Item::Action("Test lock now", |_| test_lock()),
+        ],
+    ),
+    Item::Group(
+        "Service",
+        &[
+            Item::Action("Enable/disable autostart service", |_| toggle_autostart()),
+            Item::Action("Start service now", |_| start_service()),
+            Item::Action("Stop service now", |_| stop_service()),
+        ],
+    ),
+    Item::Group(
+        "Password",
+        &[
+            Item::Action("Set/change password", set_password_from_menu),
+            Item::Action("Remove password", |_| unset_password_from_menu()),
+        ],
+    ),
 ];
 
-fn menu() -> Result<()> {
+/// The labels shown for one menu level: groups end in " >", and the level
+/// ends with "Exit" (top) or "Back" (submenu).
+fn shown_labels(items: &[Item], top: bool) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| match item {
+            Item::Action(..) => item.label().to_string(),
+            Item::Group(..) => format!("{} >", item.label()),
+        })
+        .chain([if top { EXIT } else { BACK }.to_string()])
+        .collect()
+}
+
+fn menu(auth: Authorized) -> Result<()> {
     println!(
         "Limit Computer Time v{} - Configuration",
         env!("CARGO_PKG_VERSION")
@@ -256,34 +470,100 @@ fn menu() -> Result<()> {
 
     check_dependencies();
 
-    let labels: Vec<&str> = MENU
-        .iter()
-        .map(|(label, _)| *label)
-        .chain(["Exit"])
-        .collect();
+    let mut session = Session {
+        cfg: load_config(),
+        auth,
+    };
+    run_level(MENU, None, &mut session)?;
+    println!("Goodbye!");
+    Ok(())
+}
+
+/// Show one menu level until Back/Exit or Esc. `group` is None at the top.
+fn run_level(items: &[Item], group: Option<&str>, session: &mut Session) -> Result<()> {
+    let labels = shown_labels(items, group.is_none());
     let mut position = 0usize;
     loop {
-        let mut cfg = load_config();
-        print_current_settings(&cfg);
+        session.cfg = load_config();
+        let prompt = match group {
+            None => {
+                print_current_settings(&session.cfg);
+                let state = State::load(&paths().state);
+                let running = state.is_some() && !state_is_stale(&paths().state);
+                println!(
+                    "{}",
+                    status_line(state.as_ref(), running, &gate_status(&session.cfg.browsers).summary())
+                );
+                "Choose an option".to_string()
+            }
+            Some(name) => format!("{name} (Esc: back)"),
+        };
 
-        let selection = FuzzySelect::new()
-            .with_prompt("Choose an option")
+        let Some(selection) = FuzzySelect::new()
+            .with_prompt(prompt)
             .items(&labels)
             .default(position)
-            .vim_mode(true)
-            .interact()?;
-        position = selection;
-
-        let Some((_, action)) = MENU.get(selection) else {
-            println!("Goodbye!");
+            .interact_opt()?
+        else {
             return Ok(());
         };
-        // One failed action reports and returns to the menu.
-        if let Err(e) = action(&mut cfg) {
-            println!("Error: {e:#}");
+        position = selection;
+
+        match items.get(selection) {
+            None => return Ok(()),
+            Some(Item::Group(name, children)) => run_level(children, Some(name), session)?,
+            Some(Item::Action(_, action)) => {
+                // One failed action reports and returns to the menu.
+                if let Err(e) = action(session) {
+                    println!("Error: {e:#}");
+                }
+                println!();
+            }
         }
-        println!();
     }
+}
+
+/// Send a request to the daemon and print what it did.
+fn request_and_report(action: RequestKind, auth: Option<&Authorized>) -> Result<RequestOutcome> {
+    let outcome = request::send(paths(), action, auth)?;
+    if outcome.applied {
+        println!("{}", outcome.message);
+    } else {
+        println!("Not changed: {}", outcome.message);
+    }
+    Ok(outcome)
+}
+
+fn cancel_break(session: &mut Session) -> Result<()> {
+    request_and_report(RequestKind::CancelBreak, Some(&session.auth))?;
+    Ok(())
+}
+
+fn add_extra_time(session: &mut Session) -> Result<()> {
+    let minutes: u64 = Input::new()
+        .with_prompt("Add how many minutes to today only")
+        .default(30)
+        .validate_with(|value: &u64| -> Result<(), String> {
+            parse_minutes(&value.to_string())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .interact_text()?;
+    request_and_report(RequestKind::AddMinutes { minutes }, Some(&session.auth))?;
+    Ok(())
+}
+
+fn reset_today(session: &mut Session) -> Result<()> {
+    if !Confirm::new()
+        .with_prompt("Reset today's used time to 0 (full daily budget again, extra time dropped)?")
+        .default(false)
+        .interact()?
+    {
+        println!("Nothing changed.");
+        return Ok(());
+    }
+    request_and_report(RequestKind::ResetToday, Some(&session.auth))?;
+    Ok(())
 }
 
 fn load_config() -> Config {
@@ -317,9 +597,9 @@ fn toggle_youtube() -> Result<()> {
 }
 
 /// Same checks as `--set-password`: the current password first, then the new
-/// one twice.
-fn set_password_from_menu() -> Result<()> {
-    password::set(&password::path()?, None, None, &mut TerminalPrompt)?;
+/// one twice. The menu keeps working with the new password.
+fn set_password_from_menu(session: &mut Session) -> Result<()> {
+    session.auth = password::set(&password::path()?, None, None, &mut TerminalPrompt)?;
     println!("Password saved. The menu and loosening commands now ask for it.");
     Ok(())
 }
@@ -387,6 +667,9 @@ fn print_current_settings(cfg: &Config) {
                 format_hms(state.remaining_seconds),
                 status
             );
+            if state.extra_seconds > 0 {
+                println!("  Extra time today: {}", format_seconds(state.extra_seconds));
+            }
             if state.on_break {
                 println!(
                     "  Time until break finishes: {}",
@@ -756,19 +1039,8 @@ fn have_break_now() -> Result<()> {
         })
         .interact_text()?;
 
-    BreakRequest {
-        break_seconds: minutes.saturating_mul(60),
-    }
-    .write(&paths().break_request)?;
-    println!(
-        "Requested a {} break. The daemon will lock the screen when it consumes the request.",
-        format_minutes(minutes)
-    );
-    if state_is_stale(&paths().state) {
-        println!(
-            "Note: the daemon does not appear to be running; start the service if the break does not begin."
-        );
-    }
+    // A break only tightens, so it needs no password.
+    request_and_report(RequestKind::Break { minutes }, None)?;
     Ok(())
 }
 
@@ -1921,12 +2193,261 @@ some_future_key = 42
         }
     }
 
-    #[test]
-    fn menu_labels_are_unique() {
-        let mut labels: Vec<&str> = MENU.iter().map(|(label, _)| *label).collect();
-        let count = labels.len();
-        labels.sort();
-        labels.dedup();
-        assert_eq!(labels.len(), count);
+    /// Every action label in the menu tree, depth first.
+    fn all_actions(items: &[Item], out: &mut Vec<&'static str>) {
+        for item in items {
+            match item {
+                Item::Action(label, _) => out.push(label),
+                Item::Group(_, children) => all_actions(children, out),
+            }
+        }
     }
+
+    /// The 28 actions of the v4 flat menu plus the three new ones.
+    const EXPECTED_ACTIONS: [&str; 31] = [
+        "Have a break now",
+        "Set daily time budget",
+        "Set earliest start time",
+        "Set overlay position",
+        "Enable/disable overlay",
+        "Enable/disable audio cues",
+        "Test time alert now",
+        "Test alarm now",
+        "Test lock now",
+        "Install/update lock screen timer",
+        "Remove lock screen timer",
+        "Set expired unlock grace period",
+        "Enable/disable declining grace",
+        "Set declining grace limits",
+        "Enable/disable maximum stint mode",
+        "Set maximum stint and minimum break",
+        "Enable/disable autostart service",
+        "Start service now",
+        "Stop service now",
+        "Pause browsers now",
+        "Pause browsers for N minutes",
+        "Enable browsers now",
+        "Enable/disable browser lock",
+        "Set browser lock behaviour",
+        "Set browser list",
+        "Block/unblock YouTube",
+        "Set/change password",
+        "Remove password",
+        "Cancel break",
+        "Add extra time today",
+        "Reset today's usage",
+    ];
+
+    #[test]
+    fn every_action_is_reachable_exactly_once() {
+        let mut found = Vec::new();
+        all_actions(MENU, &mut found);
+        let mut sorted = found.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), found.len(), "duplicate action in {found:?}");
+        let mut expected = EXPECTED_ACTIONS.to_vec();
+        expected.sort();
+        assert_eq!(sorted, expected);
+    }
+
+    #[test]
+    fn top_level_is_short_and_in_order() {
+        let top = shown_labels(MENU, true);
+        assert!(top.len() <= 10, "{top:?}");
+        assert_eq!(
+            top,
+            [
+                "Have a break now",
+                "Cancel break",
+                "Limits >",
+                "Unlock grace period and maximum stint settings >",
+                "Browsers >",
+                "Overlay and sound >",
+                "Tests >",
+                "Service >",
+                "Password >",
+                "Exit",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_group_has_back_and_no_nested_groups_or_empty_groups() {
+        for item in MENU {
+            if let Item::Group(name, children) = item {
+                assert!(!children.is_empty(), "{name} is empty");
+                let shown = shown_labels(children, false);
+                assert_eq!(shown.last().map(String::as_str), Some(BACK), "{name}");
+                assert_eq!(shown.iter().filter(|l| *l == BACK || *l == EXIT).count(), 1);
+                assert!(
+                    children.iter().all(|c| matches!(c, Item::Action(..))),
+                    "{name} has a nested group"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_actions_sit_where_the_spec_puts_them() {
+        let group = |name: &str| -> Vec<&'static str> {
+            MENU.iter()
+                .find_map(|item| match item {
+                    Item::Group(n, children) if *n == name => {
+                        Some(children.iter().map(Item::label).collect())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            group("Limits"),
+            [
+                "Set daily time budget",
+                "Add extra time today",
+                "Reset today's usage",
+                "Set earliest start time"
+            ]
+        );
+        assert_eq!(group("Tests"), ["Test time alert now", "Test alarm now", "Test lock now"]);
+        assert_eq!(group("Password"), ["Set/change password", "Remove password"]);
+    }
+
+    #[test]
+    fn daemon_commands_parse() {
+        let cli = parse_cli(&args(&["--cancel-break", "--password", "pw", "--json"])).unwrap();
+        assert_eq!(cli.command, Cmd::Daemon(RequestKind::CancelBreak));
+        assert!(cli.json);
+        assert_eq!(
+            parse_cli(&args(&["--add-minutes", "30"])).unwrap().command,
+            Cmd::Daemon(RequestKind::AddMinutes { minutes: 30 })
+        );
+        assert_eq!(
+            parse_cli(&args(&["--add-minutes=45"])).unwrap().command,
+            Cmd::Daemon(RequestKind::AddMinutes { minutes: 45 })
+        );
+        assert_eq!(
+            parse_cli(&args(&["--reset-today"])).unwrap().command,
+            Cmd::Daemon(RequestKind::ResetToday)
+        );
+        assert_eq!(parse_cli(&args(&["--status", "--json"])).unwrap().command, Cmd::Status);
+        assert_eq!(
+            parse_cli(&args(&["--break", "15"])).unwrap().command,
+            Cmd::Daemon(RequestKind::Break { minutes: 15 })
+        );
+
+        for bad in [
+            &["--add-minutes"][..],
+            &["--add-minutes", "0"],
+            &["--add-minutes", "-5"],
+            &["--add-minutes", "1441"],
+            &["--add-minutes", "ten"],
+            &["--break", "0"],
+            &["--cancel-break", "--reset-today"],
+            &["--json"],
+            &["--json", "--set-password"],
+        ] {
+            assert!(parse_cli(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The menu's three loosening actions send the password that opened the
+    /// menu, and the daemon checks it: they are applied with the right
+    /// password and refused once it no longer matches. A fake daemon thread
+    /// stands in for `lct` here; the real daemon is driven end to end in
+    /// tests/daemon_cli.rs. The menu itself is behind the launch gate
+    /// (tests/password_cli.rs), and a [`Session`] cannot exist without the
+    /// [`Authorized`] token that gate hands out.
+    #[test]
+    fn menu_actions_carry_the_menu_password_to_the_daemon() {
+        use lct_common::request::drain;
+        use std::time::Duration;
+
+        let home = lct_common::testutil::TempDir::new("tui-menu-gate");
+        let p = PATHS.get_or_init(|| Paths::under(home.path())).clone();
+        password::write(&p.password, "pw").unwrap();
+        let mut state: State = serde_json::from_str(r#"{"date":"2026-12-05"}"#).unwrap();
+        state.save(&p.state).unwrap();
+
+        struct NoPrompt;
+        impl password::Prompt for NoPrompt {
+            fn ask(&mut self, _: &str) -> Result<String> {
+                bail!("no terminal")
+            }
+        }
+        let mut session = Session {
+            cfg: Config::default(),
+            auth: password::authorize(&p.password, Some("pw"), &mut NoPrompt).unwrap(),
+        };
+
+        // Answers each request with whether its password matched.
+        let fake_daemon = |count: usize| {
+            let daemon_paths = p.clone();
+            thread::spawn(move || {
+                let mut seen = Vec::new();
+                for _ in 0..200 {
+                    for r in drain(&daemon_paths.requests) {
+                        let ok = password::matches(&daemon_paths.password, r.password.as_deref());
+                        let mut st = State::load(&daemon_paths.state).unwrap();
+                        st.record(RequestOutcome {
+                            id: r.id.clone(),
+                            applied: ok,
+                            message: String::new(),
+                        });
+                        st.save(&daemon_paths.state).unwrap();
+                        seen.push((r.action, ok));
+                    }
+                    if seen.len() == count {
+                        return seen;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                panic!("only got {seen:?}");
+            })
+        };
+
+        let actions = [
+            RequestKind::CancelBreak,
+            RequestKind::AddMinutes { minutes: 30 },
+            RequestKind::ResetToday,
+        ];
+        let daemon = fake_daemon(actions.len());
+        cancel_break(&mut session).unwrap();
+        for action in &actions[1..] {
+            assert!(request_and_report(*action, Some(&session.auth)).unwrap().applied);
+        }
+        let seen = daemon.join().unwrap();
+        assert_eq!(seen, actions.iter().map(|a| (*a, true)).collect::<Vec<_>>());
+
+        // The password was changed elsewhere after the menu opened: refused.
+        password::write(&p.password, "other").unwrap();
+        let daemon = fake_daemon(actions.len());
+        for action in actions {
+            assert!(!request_and_report(action, Some(&session.auth)).unwrap().applied);
+        }
+        assert!(daemon.join().unwrap().iter().all(|(_, ok)| !ok));
+
+        // Without a token nothing is even sent.
+        assert!(request_and_report(RequestKind::ResetToday, None).is_err());
+    }
+
+    #[test]
+    fn status_line_covers_break_extra_and_stopped_daemon() {
+        let mut state: State = serde_json::from_str(r#"{"date":"2026-12-05"}"#).unwrap();
+        state.remaining_seconds = 3600;
+        assert_eq!(
+            status_line(Some(&state), true, "browsers enabled"),
+            "Status: 01:00:00 left today | no break | browsers enabled"
+        );
+        state.extra_seconds = 1800;
+        state.on_break = true;
+        state.break_remaining_seconds = 600;
+        assert_eq!(
+            status_line(Some(&state), true, "browsers paused (until enabled)"),
+            "Status: 01:00:00 left today (incl. 30m extra) | on break, 00:10:00 to go | browsers paused (until enabled)"
+        );
+        assert!(status_line(Some(&state), false, "x").contains("daemon not running"));
+        assert!(status_line(None, true, "x").contains("daemon not running"));
+    }
+
 }

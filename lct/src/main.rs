@@ -10,22 +10,27 @@ use chrono::Local;
 use browser_gate::Gate;
 use lct_common::config::{Config, MAX_DAILY_MINUTES};
 use lct_common::desktop::{is_screen_locked, lock_screen, play_alarm};
+use lct_common::password;
 use lct_common::paths::Paths;
-use lct_common::state::{format_hms, BreakRequest, State};
+use lct_common::request::{self, Request, RequestKind, RequestOutcome};
+use lct_common::state::{format_hms, unix_now, State};
 
-fn try_begin_manual_break(state: &mut State, break_seconds: u64, policy: &mut GracePolicy) -> bool {
+/// Start a manual break, or Err with the reason it was refused.
+fn try_begin_manual_break(
+    state: &mut State,
+    break_seconds: u64,
+    policy: &mut GracePolicy,
+) -> Result<(), &'static str> {
     if state.expired {
-        eprintln!("lct: ignored break request because the daily timer is already expired");
-        return false;
+        return Err("Today's time has already run out, so there is no break to start.");
     }
     // A request while a break is running would overwrite the countdown, letting a
     // short manual break replace a mandatory stint break and re-arm a full stint.
     if state.on_break {
-        eprintln!("lct: ignored break request because a break is already in progress");
-        return false;
+        return Err("A break is already running.");
     }
     begin_manual_break(state, break_seconds, policy);
-    true
+    Ok(())
 }
 
 fn begin_manual_break(state: &mut State, break_seconds: u64, policy: &mut GracePolicy) {
@@ -38,6 +43,163 @@ fn begin_manual_break(state: &mut State, break_seconds: u64, policy: &mut GraceP
         format_hms(state.break_remaining_seconds)
     );
     policy.reset();
+}
+
+/// What the main loop must do after a request was applied.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Effects {
+    /// Lock the screen now (a break started).
+    lock: bool,
+    /// Today's remaining time changed: re-arm the spoken cues and the alarm.
+    timer_changed: bool,
+    /// Away time counted toward a voluntary break starts again from zero.
+    reset_away: bool,
+}
+
+/// Apply one request to the state. `password_ok` is the daemon's own check of
+/// the password carried in the request; loosening requests are refused
+/// without it. `today` and `now` (unix seconds) are passed in so tests can
+/// fake the clock.
+fn apply_request(
+    state: &mut State,
+    config: &Config,
+    request: &Request,
+    password_ok: bool,
+    today: chrono::NaiveDate,
+    now: u64,
+    policy: &mut GracePolicy,
+) -> (RequestOutcome, Effects) {
+    let mut effects = Effects::default();
+    let result = if let Err(reason) = request.check_fresh(today, now) {
+        Err(reason)
+    } else if request.action.loosens() && !password_ok {
+        Err("Wrong or missing password; nothing changed.".to_string())
+    } else {
+        match request.action {
+            RequestKind::Break { minutes } => {
+                let seconds = minutes.clamp(1, MAX_DAILY_MINUTES) * 60;
+                try_begin_manual_break(state, seconds, policy)
+                    .map(|()| {
+                        effects.lock = true;
+                        effects.reset_away = true;
+                        format!("Break started: {}.", format_hms(seconds))
+                    })
+                    .map_err(str::to_string)
+            }
+            RequestKind::CancelBreak => cancel_break(state, config, policy).map(|()| {
+                effects.reset_away = true;
+                "Break cancelled; a fresh stint has started.".to_string()
+            }),
+            RequestKind::AddMinutes { minutes } => {
+                add_extra_time(state, minutes, policy).map(|()| {
+                    effects.timer_changed = true;
+                    format!(
+                        "Added {minutes} min for today; {} left today.",
+                        format_hms(state.remaining_seconds)
+                    )
+                })
+            }
+            RequestKind::ResetToday => {
+                reset_today(state, policy);
+                effects.timer_changed = true;
+                Ok(format!(
+                    "Today's usage reset; {} left today.",
+                    format_hms(state.remaining_seconds)
+                ))
+            }
+        }
+    };
+
+    let (applied, message) = match result {
+        Ok(message) => (true, message),
+        Err(message) => (false, message),
+    };
+    eprintln!(
+        "lct: request {:?} {}: {message}",
+        request.action,
+        if applied { "applied" } else { "refused" }
+    );
+    let outcome = RequestOutcome {
+        id: request.id.clone(),
+        applied,
+        message,
+    };
+    (outcome, effects)
+}
+
+/// End a running break (manual or maximum-stint) and start a fresh stint, so
+/// the next stint break is a full stint away.
+fn cancel_break(state: &mut State, config: &Config, policy: &mut GracePolicy) -> Result<(), String> {
+    if !state.on_break {
+        return Err(if state.start_remaining_seconds > 0 {
+            "No break is running (the earliest start time is a separate setting under Limits)."
+        } else {
+            "No break is running."
+        }
+        .to_string());
+    }
+    state.on_break = false;
+    state.break_remaining_seconds = 0;
+    state.stint_remaining_seconds = config.max_stint_seconds();
+    state.grace_level = 0;
+    state.grace_remaining_seconds = 0;
+    state.message = "break cancelled: stint reset".to_string();
+    policy.reset();
+    Ok(())
+}
+
+/// Add time to today only. If the day had expired, enforcement ends until
+/// the new time runs out. The configured daily budget is not touched.
+fn add_extra_time(state: &mut State, minutes: u64, policy: &mut GracePolicy) -> Result<(), String> {
+    if !(1..=MAX_DAILY_MINUTES).contains(&minutes) {
+        return Err(format!("Minutes must be between 1 and {MAX_DAILY_MINUTES}."));
+    }
+    let seconds = minutes * 60;
+    let max_extra = MAX_DAILY_MINUTES * 60;
+    if state.extra_seconds.saturating_add(seconds) > max_extra {
+        return Err(format!(
+            "Extra time today is capped at {}; {} already added.",
+            format_hms(max_extra),
+            format_hms(state.extra_seconds)
+        ));
+    }
+    state.extra_seconds += seconds;
+    state.remaining_seconds = state.remaining_seconds.saturating_add(seconds);
+    if state.expired {
+        state.expired = false;
+        state.grace_level = 0;
+        state.grace_remaining_seconds = 0;
+        policy.reset();
+    }
+    state.message = "extra time added".to_string();
+    Ok(())
+}
+
+/// Today's used time back to zero: the full daily budget is available again,
+/// extra time is dropped and the expired and declining-grace state is
+/// cleared. A running break and the stint counter are left alone (Cancel
+/// break ends a break).
+fn reset_today(state: &mut State, policy: &mut GracePolicy) {
+    state.extra_seconds = 0;
+    state.remaining_seconds = state.daily_budget_seconds;
+    state.expired = false;
+    state.grace_level = 0;
+    state.grace_remaining_seconds = 0;
+    state.message = "today's usage reset".to_string();
+    policy.reset();
+}
+
+/// Start a new day when the date changed: full budget, no extra time, full
+/// stint. Recent request outcomes are kept for clients still waiting on them.
+/// Returns true when the day rolled over.
+fn roll_day(state: &mut State, config: &Config, today: chrono::NaiveDate) -> bool {
+    if state.date == today {
+        return false;
+    }
+    let done = std::mem::take(&mut state.requests_done);
+    *state = State::fresh(config, today);
+    state.requests_done = done;
+    true
 }
 
 /// In-memory bookkeeping for the relock grace countdown and the declining-grace
@@ -119,8 +281,7 @@ fn main() -> Result<()> {
             config = reloaded;
         }
         let now_date = Local::now().date_naive();
-        if state.date != now_date {
-            state = State::fresh(&config, now_date);
+        if roll_day(&mut state, &config, now_date) {
             cue_state.reset();
             grace_policy.reset();
             away_streak_seconds = 0;
@@ -135,9 +296,25 @@ fn main() -> Result<()> {
         let elapsed = now.saturating_duration_since(last_tick);
         last_tick = now;
 
-        if let Some(request) = BreakRequest::consume(&paths.break_request) {
-            if try_begin_manual_break(&mut state, request.break_seconds, &mut grace_policy) {
+        for request in request::drain(&paths.requests) {
+            let password_ok = password::matches(&paths.password, request.password.as_deref());
+            let (outcome, effects) = apply_request(
+                &mut state,
+                &config,
+                &request,
+                password_ok,
+                now_date,
+                unix_now(),
+                &mut grace_policy,
+            );
+            state.record(outcome);
+            if effects.reset_away {
                 away_streak_seconds = 0;
+            }
+            if effects.timer_changed {
+                cue_state.reset();
+            }
+            if effects.lock {
                 lock_screen();
             }
         }
@@ -330,19 +507,19 @@ fn acquire_instance_lock(path: &Path) -> Result<File> {
 }
 
 /// Follow a budget edit while keeping the time already used today, so
-/// changing 5h to 4h after 3h of use leaves 1h, not 4h. Returns true when the
-/// budget changed.
+/// changing 5h to 4h after 3h of use leaves 1h, not 4h. Extra time added for
+/// today stays on top of the new budget. Returns true when the budget changed.
 fn apply_budget_change(state: &mut State, config: &Config) -> bool {
     let budget_seconds = config.daily_seconds();
     if state.daily_budget_seconds == budget_seconds {
         return false;
     }
 
-    let used = state
-        .daily_budget_seconds
-        .saturating_sub(state.remaining_seconds);
+    let used = state.used_seconds();
     state.daily_budget_seconds = budget_seconds;
-    state.remaining_seconds = budget_seconds.saturating_sub(used);
+    state.remaining_seconds = budget_seconds
+        .saturating_add(state.extra_seconds)
+        .saturating_sub(used);
     // At zero the main loop expires and locks on the next unlocked tick.
     if state.remaining_seconds > 0 {
         state.expired = false;
@@ -843,7 +1020,7 @@ mod tests {
 
         let started = try_begin_manual_break(&mut state, 60, &mut policy);
 
-        assert!(!started);
+        assert!(started.is_err());
         assert!(state.on_break);
         assert_eq!(state.break_remaining_seconds, 15 * 60);
     }
@@ -858,7 +1035,7 @@ mod tests {
 
         let started = try_begin_manual_break(&mut state, 15 * 60, &mut policy);
 
-        assert!(!started);
+        assert!(started.is_err());
         assert!(!state.on_break);
     }
 
@@ -1035,6 +1212,334 @@ mod tests {
         let config = Config::from_toml(toml_str).expect("should parse");
         assert_eq!(config.time.earliest_start, None);
         assert_eq!(config.earliest_start_seconds(), None);
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    //! The daemon side of each request, on a fake clock: `today` and `now`
+    //! are passed in, nothing reads the real time or touches the session.
+    use super::*;
+    use chrono::NaiveDate;
+    use lct_common::testutil::TempDir;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn day() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 5).unwrap()
+    }
+
+    fn stint_config() -> Config {
+        let mut config = Config::default();
+        config.stint.enabled = true;
+        config.stint.max_stint_minutes = 120;
+        config.stint.min_break_minutes = 60;
+        config
+    }
+
+    fn req(action: RequestKind) -> Request {
+        Request::new(action, day(), NOW)
+    }
+
+    fn apply(state: &mut State, config: &Config, action: RequestKind) -> (RequestOutcome, Effects) {
+        apply_request(state, config, &req(action), true, day(), NOW, &mut GracePolicy::new())
+    }
+
+    #[test]
+    fn cancel_manual_break() {
+        let config = Config::default();
+        let mut state = State::fresh(&config, day());
+        let mut policy = GracePolicy::new();
+        try_begin_manual_break(&mut state, 15 * 60, &mut policy).unwrap();
+        let remaining = state.remaining_seconds;
+
+        let (outcome, effects) = apply(&mut state, &config, RequestKind::CancelBreak);
+        assert!(outcome.applied, "{}", outcome.message);
+        assert!(!state.on_break);
+        assert_eq!(state.break_remaining_seconds, 0);
+        assert_eq!(state.remaining_seconds, remaining, "daily time untouched");
+        assert!(!effects.lock);
+    }
+
+    #[test]
+    fn cancel_stint_break_starts_a_fresh_stint() {
+        let config = stint_config();
+        let mut state = State::fresh(&config, day());
+        // Forced break after a full stint.
+        state.stint_remaining_seconds = 0;
+        state.on_break = true;
+        state.break_remaining_seconds = config.min_break_seconds();
+        state.grace_level = 2;
+
+        let (outcome, _) = apply(&mut state, &config, RequestKind::CancelBreak);
+        assert!(outcome.applied);
+        assert!(!state.on_break);
+        assert_eq!(state.stint_remaining_seconds, 120 * 60);
+        assert_eq!(state.grace_level, 0);
+
+        // A full stint is ahead, so the next running tick does not break again.
+        assert!(state.stint_remaining_seconds > 1);
+    }
+
+    #[test]
+    fn cancel_with_no_break_says_so() {
+        let config = stint_config();
+        let mut state = State::fresh(&config, day());
+        state.stint_remaining_seconds = 300;
+        let before = serde_json::to_value(&state).unwrap();
+
+        let (outcome, effects) = apply(&mut state, &config, RequestKind::CancelBreak);
+        assert!(!outcome.applied);
+        assert_eq!(outcome.message, "No break is running.");
+        assert_eq!(effects, Effects::default());
+        assert_eq!(serde_json::to_value(&state).unwrap(), before, "nothing changed");
+    }
+
+    #[test]
+    fn add_minutes_before_expiry() {
+        let config = Config::default();
+        let mut state = State::fresh(&config, day());
+        state.remaining_seconds = 600;
+
+        let (outcome, effects) = apply(&mut state, &config, RequestKind::AddMinutes { minutes: 30 });
+        assert!(outcome.applied);
+        assert!(effects.timer_changed);
+        assert_eq!(state.remaining_seconds, 600 + 1800);
+        assert_eq!(state.extra_seconds, 1800);
+        assert_eq!(state.daily_budget_seconds, config.daily_seconds(), "limit untouched");
+        assert!(!state.expired);
+    }
+
+    #[test]
+    fn add_minutes_after_expiry_ends_enforcement() {
+        let config = Config::default();
+        let mut state = State::fresh(&config, day());
+        state.remaining_seconds = 0;
+        state.expired = true;
+        state.grace_level = 3;
+        state.grace_remaining_seconds = 4;
+        let mut policy = GracePolicy::new();
+        policy.pending_escalate = true;
+
+        let (outcome, _) = apply_request(
+            &mut state,
+            &config,
+            &req(RequestKind::AddMinutes { minutes: 30 }),
+            true,
+            day(),
+            NOW,
+            &mut policy,
+        );
+        assert!(outcome.applied);
+        assert!(!state.expired);
+        assert_eq!(state.remaining_seconds, 1800);
+        assert_eq!(state.grace_level, 0);
+        assert_eq!(state.grace_remaining_seconds, 0);
+        assert!(!policy.pending_escalate);
+        assert_eq!(state.used_seconds(), config.daily_seconds());
+    }
+
+    #[test]
+    fn add_minutes_rejects_zero_and_caps_extra() {
+        let config = Config::default();
+        let mut state = State::fresh(&config, day());
+        assert!(!apply(&mut state, &config, RequestKind::AddMinutes { minutes: 0 }).0.applied);
+        assert!(apply(&mut state, &config, RequestKind::AddMinutes { minutes: MAX_DAILY_MINUTES }).0.applied);
+        let (outcome, _) = apply(&mut state, &config, RequestKind::AddMinutes { minutes: 1 });
+        assert!(!outcome.applied);
+        assert_eq!(state.extra_seconds, MAX_DAILY_MINUTES * 60);
+    }
+
+    #[test]
+    fn extra_time_survives_a_budget_edit_and_counts_as_used() {
+        let config = Config::default();
+        let mut state = State::fresh(&config, day());
+        state.remaining_seconds = 3600; // 4h used of 5h
+        apply(&mut state, &config, RequestKind::AddMinutes { minutes: 30 });
+        assert_eq!(state.remaining_seconds, 5400);
+
+        let mut six = Config::default();
+        six.time.daily_hours = 6;
+        apply_budget_change(&mut state, &six);
+        // 6h + 30m extra - 4h used.
+        assert_eq!(state.remaining_seconds, 2 * 3600 + 1800);
+        assert_eq!(state.extra_seconds, 1800);
+    }
+
+    #[test]
+    fn add_minutes_then_midnight_reset() {
+        let config = Config::default();
+        let mut state = State::fresh(&config, day());
+        state.remaining_seconds = 0;
+        state.expired = true;
+        let (outcome, _) = apply(&mut state, &config, RequestKind::AddMinutes { minutes: 30 });
+        state.record(outcome);
+        assert_eq!(state.remaining_seconds, 1800);
+
+        // Same day: nothing rolls.
+        assert!(!roll_day(&mut state, &config, day()));
+        assert_eq!(state.extra_seconds, 1800);
+
+        // Midnight: back to the plain budget, extra gone, outcome kept.
+        let tomorrow = day().succ_opt().unwrap();
+        assert!(roll_day(&mut state, &config, tomorrow));
+        assert_eq!(state.date, tomorrow);
+        assert_eq!(state.extra_seconds, 0);
+        assert_eq!(state.remaining_seconds, config.daily_seconds());
+        assert_eq!(state.daily_budget_seconds, config.daily_seconds());
+        assert!(!state.expired);
+        assert_eq!(state.requests_done.len(), 1);
+    }
+
+    #[test]
+    fn yesterdays_request_is_ignored_after_midnight() {
+        let config = Config::default();
+        let mut state = State::fresh(&config, day().succ_opt().unwrap());
+        let late = req(RequestKind::AddMinutes { minutes: 30 });
+        let (outcome, effects) = apply_request(
+            &mut state,
+            &config,
+            &late,
+            true,
+            day().succ_opt().unwrap(),
+            NOW + 5,
+            &mut GracePolicy::new(),
+        );
+        assert!(!outcome.applied);
+        assert!(outcome.message.contains("day has changed"), "{}", outcome.message);
+        assert_eq!(effects, Effects::default());
+        assert_eq!(state.extra_seconds, 0);
+    }
+
+    #[test]
+    fn old_request_is_ignored() {
+        let config = Config::default();
+        let mut state = State::fresh(&config, day());
+        let (outcome, _) = apply_request(
+            &mut state,
+            &config,
+            &req(RequestKind::ResetToday),
+            true,
+            day(),
+            NOW + request::REQUEST_TTL_SECONDS + 1,
+            &mut GracePolicy::new(),
+        );
+        assert!(!outcome.applied);
+    }
+
+    #[test]
+    fn reset_today_restores_the_full_budget() {
+        let config = Config::default();
+        let mut state = State::fresh(&config, day());
+        apply(&mut state, &config, RequestKind::AddMinutes { minutes: 30 });
+        state.remaining_seconds = 0;
+        state.expired = true;
+        state.grace_level = 2;
+        state.grace_remaining_seconds = 3;
+
+        let (outcome, effects) = apply(&mut state, &config, RequestKind::ResetToday);
+        assert!(outcome.applied);
+        assert!(effects.timer_changed);
+        assert_eq!(state.remaining_seconds, config.daily_seconds());
+        assert_eq!(state.used_seconds(), 0);
+        assert_eq!(state.extra_seconds, 0);
+        assert!(!state.expired);
+        assert_eq!(state.grace_level, 0);
+        assert_eq!(state.grace_remaining_seconds, 0);
+        assert_eq!(state.daily_budget_seconds, config.daily_seconds(), "limit untouched");
+    }
+
+    #[test]
+    fn reset_today_leaves_a_running_break_alone() {
+        let config = stint_config();
+        let mut state = State::fresh(&config, day());
+        state.on_break = true;
+        state.break_remaining_seconds = 600;
+        apply(&mut state, &config, RequestKind::ResetToday);
+        assert!(state.on_break);
+        assert_eq!(state.break_remaining_seconds, 600);
+    }
+
+    #[test]
+    fn loosening_requests_need_the_password_break_does_not() {
+        let config = stint_config();
+        for action in [
+            RequestKind::CancelBreak,
+            RequestKind::AddMinutes { minutes: 30 },
+            RequestKind::ResetToday,
+        ] {
+            let mut state = State::fresh(&config, day());
+            state.on_break = true;
+            state.break_remaining_seconds = 600;
+            state.remaining_seconds = 0;
+            state.expired = true;
+            let before = serde_json::to_value(&state).unwrap();
+            let (outcome, effects) = apply_request(
+                &mut state,
+                &config,
+                &req(action),
+                false,
+                day(),
+                NOW,
+                &mut GracePolicy::new(),
+            );
+            assert!(!outcome.applied, "{action:?}");
+            assert!(outcome.message.contains("password"), "{}", outcome.message);
+            assert_eq!(effects, Effects::default());
+            assert_eq!(serde_json::to_value(&state).unwrap(), before, "{action:?}");
+        }
+
+        let mut state = State::fresh(&config, day());
+        let (outcome, effects) = apply_request(
+            &mut state,
+            &config,
+            &req(RequestKind::Break { minutes: 10 }),
+            false,
+            day(),
+            NOW,
+            &mut GracePolicy::new(),
+        );
+        assert!(outcome.applied);
+        assert!(effects.lock);
+        assert_eq!(state.break_remaining_seconds, 600);
+    }
+
+    #[test]
+    fn hand_written_request_needs_the_right_password() {
+        // The daemon checks the password file itself: a request file written
+        // by hand without the password is refused.
+        let dir = TempDir::new("daemon-pw");
+        let paths = Paths::under(dir.path());
+        lct_common::password::write(&paths.password, "pw").unwrap();
+        let config = Config::default();
+        let mut state = State::fresh(&config, day());
+        state.remaining_seconds = 0;
+        state.expired = true;
+
+        let mut forged = req(RequestKind::AddMinutes { minutes: 60 });
+        forged.password = Some("guess".into());
+        forged.submit(&paths.requests).unwrap();
+        let mut good = req(RequestKind::AddMinutes { minutes: 5 });
+        good.password = Some("pw".into());
+        good.submit(&paths.requests).unwrap();
+
+        for request in request::drain(&paths.requests) {
+            let ok = password::matches(&paths.password, request.password.as_deref());
+            let (outcome, _) = apply_request(
+                &mut state,
+                &config,
+                &request,
+                ok,
+                day(),
+                NOW,
+                &mut GracePolicy::new(),
+            );
+            state.record(outcome);
+        }
+        assert_eq!(state.extra_seconds, 300);
+        assert_eq!(state.requests_done.len(), 2);
+        let refused = state.requests_done.iter().find(|o| o.id == forged.id).unwrap();
+        assert!(!refused.applied);
     }
 }
 

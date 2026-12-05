@@ -8,6 +8,7 @@ pub mod desktop;
 pub mod fsutil;
 pub mod password;
 pub mod paths;
+pub mod request;
 pub mod state;
 #[doc(hidden)]
 pub mod testutil;

@@ -1,5 +1,6 @@
-//! `~/.config/lct/state.json` (written by the daemon every second) and
-//! `break-request.json` (written by the TUI, consumed by the daemon).
+//! `~/.config/lct/state.json`, written only by the daemon, once a second.
+//! Other programs read it; they ask the daemon for changes through
+//! [`crate::request`].
 
 use std::fs;
 use std::path::Path;
@@ -11,10 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::fsutil::write_atomic;
+use crate::request::RequestOutcome;
 
 /// The daemon rewrites state.json every second; a file older than this means
 /// the daemon is not running and its countdown is stale.
 pub const STATE_STALE_SECONDS: u64 = 10;
+/// Request outcomes kept in the state file for clients waiting on them.
+pub const KEPT_OUTCOMES: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
@@ -23,6 +27,10 @@ pub struct State {
     pub daily_budget_seconds: u64,
     #[serde(default)]
     pub remaining_seconds: u64,
+    /// Extra time a parent added for today only; cleared at midnight and by
+    /// "reset today's usage". Today's allowance is budget + extra.
+    #[serde(default)]
+    pub extra_seconds: u64,
     #[serde(default)]
     pub expired: bool,
     #[serde(default)]
@@ -50,6 +58,9 @@ pub struct State {
     pub updated_at: u64,
     #[serde(default)]
     pub message: String,
+    /// What the daemon did with the most recent requests, newest last.
+    #[serde(default)]
+    pub requests_done: Vec<RequestOutcome>,
 }
 
 impl State {
@@ -60,6 +71,7 @@ impl State {
             date,
             daily_budget_seconds: config.daily_seconds(),
             remaining_seconds: config.daily_seconds(),
+            extra_seconds: 0,
             expired: false,
             locked: false,
             grace_remaining_seconds: 0,
@@ -72,7 +84,22 @@ impl State {
             start_remaining_seconds: config.earliest_start_remaining(date).unwrap_or(0),
             updated_at: 0,
             message: "running".to_string(),
+            requests_done: Vec::new(),
         }
+    }
+
+    /// Time used today: today's allowance (budget + extra) minus what is left.
+    pub fn used_seconds(&self) -> u64 {
+        self.daily_budget_seconds
+            .saturating_add(self.extra_seconds)
+            .saturating_sub(self.remaining_seconds)
+    }
+
+    /// Remember a request outcome, keeping only the latest few.
+    pub fn record(&mut self, outcome: RequestOutcome) {
+        self.requests_done.push(outcome);
+        let excess = self.requests_done.len().saturating_sub(KEPT_OUTCOMES);
+        self.requests_done.drain(..excess);
     }
 
     pub fn load(path: &Path) -> Option<Self> {
@@ -94,35 +121,6 @@ pub fn state_is_stale(path: &Path) -> bool {
             .map(|age| age.as_secs() > STATE_STALE_SECONDS)
             .unwrap_or(false),
         Err(_) => true,
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BreakRequest {
-    pub break_seconds: u64,
-}
-
-impl BreakRequest {
-    pub fn write(&self, path: &Path) -> Result<()> {
-        write_atomic(path, serde_json::to_string_pretty(self)?.as_bytes(), 0o644)
-    }
-
-    /// Read and delete a pending request. A broken or zero-length request is
-    /// deleted and ignored.
-    pub fn consume(path: &Path) -> Option<Self> {
-        let contents = fs::read_to_string(path).ok()?;
-        let parsed = serde_json::from_str::<Self>(&contents);
-        if let Err(e) = fs::remove_file(path) {
-            eprintln!("lct: failed to remove consumed break request: {e}");
-        }
-        match parsed {
-            Ok(request) if request.break_seconds > 0 => Some(request),
-            Ok(_) => None,
-            Err(e) => {
-                eprintln!("lct: failed to parse break request: {e}");
-                None
-            }
-        }
     }
 }
 
@@ -153,21 +151,24 @@ mod tests {
     }
 
     #[test]
-    fn break_request_roundtrip_and_consume() {
-        let dir = TempDir::new("break-request");
-        let path = dir.path().join("break-request.json");
-        BreakRequest { break_seconds: 900 }.write(&path).unwrap();
-        assert_eq!(BreakRequest::consume(&path).unwrap().break_seconds, 900);
-        assert!(!path.exists());
-        assert!(BreakRequest::consume(&path).is_none());
+    fn used_time_counts_extra_and_outcomes_are_capped() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let mut state = State::fresh(&Config::default(), date);
+        assert_eq!(state.used_seconds(), 0);
+        state.extra_seconds = 1800;
+        state.remaining_seconds = 3600;
+        assert_eq!(state.used_seconds(), 5 * 3600 + 1800 - 3600);
 
-        fs::write(&path, "{\"break_seconds\":0}").unwrap();
-        assert!(BreakRequest::consume(&path).is_none());
-        assert!(!path.exists());
-
-        fs::write(&path, "nope").unwrap();
-        assert!(BreakRequest::consume(&path).is_none());
-        assert!(!path.exists());
+        for n in 0..KEPT_OUTCOMES + 3 {
+            state.record(RequestOutcome {
+                id: n.to_string(),
+                applied: true,
+                message: String::new(),
+            });
+        }
+        assert_eq!(state.requests_done.len(), KEPT_OUTCOMES);
+        assert_eq!(state.requests_done.last().unwrap().id, (KEPT_OUTCOMES + 2).to_string());
+        assert_eq!(state.requests_done[0].id, "3");
     }
 
     #[test]

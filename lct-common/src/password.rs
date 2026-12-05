@@ -81,20 +81,43 @@ impl Prompt for TerminalPrompt {
     }
 }
 
+/// Proof that the password check passed, or that no password is set. Only
+/// [`authorize`] makes one, so code that loosens limits can demand it by type.
+/// It carries the password that was checked, so a request to the daemon can
+/// show it again (the daemon checks loosening requests itself).
+pub struct Authorized(Option<String>);
+
+impl Authorized {
+    /// The password that was checked; None when no password is set.
+    pub fn password(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl std::fmt::Debug for Authorized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Authorized(..)")
+    }
+}
+
 /// Require the password when one is set; succeed straight away when none is.
 ///
 /// `supplied` is the `--password` value. Without it, `LCT_PASSWORD` is used.
 /// A supplied or environment password gets one check and no retries, so a
 /// script fails fast. Otherwise the person is asked up to [`MAX_TRIES`] times.
-pub fn authorize(path: &Path, supplied: Option<&str>, prompt: &mut dyn Prompt) -> Result<()> {
+pub fn authorize(
+    path: &Path,
+    supplied: Option<&str>,
+    prompt: &mut dyn Prompt,
+) -> Result<Authorized> {
     let Some(expected) = read(path)? else {
-        return Ok(());
+        return Ok(Authorized(None));
     };
 
     let from_env = std::env::var(PASSWORD_ENV).ok().filter(|v| !v.is_empty());
     if let Some(given) = supplied.map(str::to_string).or(from_env) {
         if given == expected {
-            return Ok(());
+            return Ok(Authorized(Some(given)));
         }
         bail!("wrong password");
     }
@@ -106,13 +129,24 @@ pub fn authorize(path: &Path, supplied: Option<&str>, prompt: &mut dyn Prompt) -
             )
         })?;
         if given == expected {
-            return Ok(());
+            return Ok(Authorized(Some(given)));
         }
         if attempt < MAX_TRIES {
             eprintln!("Wrong password, try again.");
         }
     }
     bail!("wrong password ({MAX_TRIES} tries)")
+}
+
+/// The daemon's check of a password carried in a request: true when no
+/// password is set or `given` matches it. An unreadable password file fails
+/// closed.
+pub fn matches(path: &Path, given: Option<&str>) -> bool {
+    match read(path) {
+        Ok(None) => true,
+        Ok(Some(expected)) => given == Some(expected.as_str()),
+        Err(_) => false,
+    }
 }
 
 /// The new password for `--set-password`: `--new-password`, then
@@ -135,16 +169,18 @@ pub fn new_password(supplied: Option<&str>, prompt: &mut dyn Prompt) -> Result<S
 }
 
 /// `--set-password`: ask for the current password when one is set, then store
-/// the new one.
+/// the new one. Returns the token for the new password, so an open menu keeps
+/// working after the password was changed from it.
 pub fn set(
     path: &Path,
     current: Option<&str>,
     new: Option<&str>,
     prompt: &mut dyn Prompt,
-) -> Result<()> {
+) -> Result<Authorized> {
     authorize(path, current, prompt)?;
     let value = new_password(new, prompt)?;
-    write(path, &value)
+    write(path, &value)?;
+    Ok(Authorized(Some(value)))
 }
 
 /// `--unset-password`: ask for the current password, then delete the file.
@@ -404,6 +440,32 @@ mod tests {
         assert!(is_set(&path));
         assert!(unset(&path, None, &mut Scripted(vec!["x", "pw"], 0)).unwrap());
         assert!(!is_set(&path));
+    }
+
+    #[test]
+    fn authorized_carries_the_checked_password_and_hides_it() {
+        let _env = clean_env();
+        let (_dir, path) = setup("pw-token");
+        assert_eq!(authorize(&path, None, &mut Scripted(vec![], 0)).unwrap().password(), None);
+        write(&path, "pw").unwrap();
+        let token = authorize(&path, None, &mut Scripted(vec!["pw"], 0)).unwrap();
+        assert_eq!(token.password(), Some("pw"));
+        assert_eq!(format!("{token:?}"), "Authorized(..)");
+        assert_eq!(authorize(&path, Some("pw"), &mut Scripted(vec![], 0)).unwrap().password(), Some("pw"));
+    }
+
+    #[test]
+    fn daemon_side_match() {
+        let (_dir, path) = setup("pw-match");
+        assert!(matches(&path, None));
+        assert!(matches(&path, Some("x")));
+        write(&path, "pw").unwrap();
+        assert!(matches(&path, Some("pw")));
+        assert!(!matches(&path, Some("nope")));
+        assert!(!matches(&path, None));
+        remove(&path).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        assert!(!matches(&path, Some("pw")));
     }
 
     #[test]

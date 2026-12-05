@@ -47,6 +47,12 @@ cargo test -p lct -p lct-common -p limit-computer-time-tui -p browser-gate
 cargo run -p limit-computer-time-tui
 ```
 
+`limit-computer-time-tui/tests/daemon_cli.rs` starts the real `lct` daemon in
+a temporary HOME with an empty `PATH` (so it cannot lock or query the
+session) and drives `--break`, `--cancel-break`, `--add-minutes`,
+`--reset-today` and `--status` against it. It needs the `lct` binary, which
+the command above builds.
+
 `timer-overlay` needs `gtk-layer-shell` to build; the other crates do not.
 
 The overlay's click-through test runs the real overlay in a private headless
@@ -83,6 +89,11 @@ With no password set, everything works as before. With a password set:
   `browser-gate off`, `browser-gate test`, `--youtube-status`,
   `--block-youtube`.
 
+- `--cancel-break`, `--add-minutes N` and `--reset-today` ask for it
+  (see [Today's time from the command line](#todays-time-from-the-command-line)).
+  The daemon checks the password again before applying them, so a request
+  file written by hand does not get round it.
+
 Everything else that loosens limits (budget, breaks, stint, grace, service
 stop/uninstall, browser lock settings, password change) is in the TUI menu,
 which is behind the password as a whole.
@@ -101,6 +112,81 @@ Under `sudo`, the password file of the user who ran `sudo` is used.
 
 The files live in the child's own home, so a child who knows how to edit or
 delete them, or stop the user service, can still get around LCT.
+
+## TUI menu
+
+`limit-computer-time-tui` opens the menu (after the password, if one is set).
+A status line above the menu shows the time left today, whether a break is
+running and whether browsers are paused. Groups open a submenu; `Back` (or
+Esc) returns to the menu above, `Exit` leaves. Type to filter the entries.
+
+```text
+Have a break now
+Cancel break
+Limits >                 Set daily time budget, Add extra time today,
+                         Reset today's usage, Set earliest start time
+Unlock grace period and maximum stint settings >
+                         Set expired unlock grace period, Enable/disable
+                         declining grace, Set declining grace limits,
+                         Enable/disable maximum stint mode, Set maximum
+                         stint and minimum break
+Browsers >               Pause browsers now, Pause browsers for N minutes,
+                         Enable browsers now, Enable/disable browser lock,
+                         Set browser lock behaviour, Set browser list,
+                         Block/unblock YouTube
+Overlay and sound >      Set overlay position, Enable/disable overlay,
+                         Enable/disable audio cues, Install/update lock
+                         screen timer, Remove lock screen timer
+Tests >                  Test time alert now, Test alarm now, Test lock now
+Service >                Enable/disable autostart service, Start service
+                         now, Stop service now
+Password >               Set/change password, Remove password
+Exit
+```
+
+- **Cancel break** ends a running break, a manual one or a forced
+  maximum-stint break, and starts a fresh stint, so the next forced break is
+  a full stint away. With no break running it says so and changes nothing.
+- **Add extra time today** adds minutes to today only; the configured daily
+  budget stays as it is. If today's time had already run out, the extra time
+  ends the lock until it is used up. Extra time is gone at midnight. A
+  budget change later in the day keeps it on top of the new budget.
+- **Reset today's usage** (asks to confirm) sets today's used time back to 0:
+  the full daily budget is available again, extra time is dropped and the
+  expired and declining-grace state is cleared. A running break is left
+  alone; use Cancel break for that.
+
+These three, and Have a break now, are applied by the running `lct` daemon,
+which is the only program that writes `state.json`. The overlay and the lock
+screen timer read that file every second, so they show the new time within a
+second or two. If the daemon is not running, nothing changes and the TUI says
+so.
+
+## Today's time from the command line
+
+The same actions without the menu, for scripts and agents:
+
+```bash
+limit-computer-time-tui --status                 # one line; add --json for JSON
+limit-computer-time-tui --break 15               # break now (no password)
+limit-computer-time-tui --cancel-break           # password
+limit-computer-time-tui --add-minutes 30         # password; today only
+limit-computer-time-tui --reset-today            # password
+LCT_PASSWORD='pw' limit-computer-time-tui --add-minutes 30 --json
+```
+
+The password comes from `--password`, `LCT_PASSWORD`, or a hidden prompt,
+as for the other gated commands. `--json` prints the daemon's answer as
+`{"id":…,"applied":true|false,"message":…}`. Exit codes: 0 done, 2 the
+daemon declined (for example no break is running, or extra time is already
+at its 24h cap), 1 error (wrong password, daemon not running or not
+answering, bad argument).
+
+How it works: the TUI writes one request file into
+`~/.config/lct/requests/` (mode 0600) and waits up to 5 seconds for the
+daemon's answer in `state.json`. A request the daemon has not taken by then
+is withdrawn. The daemon ignores requests older than a minute or made on an
+earlier day, so "add 30 minutes" cannot carry over to tomorrow.
 
 ## Block YouTube
 
@@ -229,7 +315,7 @@ pause_on_break = true
 quick_minutes = 5
 ```
 
-Config and state files are version-tolerant: a file written by an older release loads cleanly (missing keys fall back to defaults), unknown keys from a newer release are ignored, and the daemon moves a config that does not parse to `config.toml.bak` and starts from defaults rather than crashing. On startup the daemon stamps the current `version` and rewrites the file so newly added sections appear after an upgrade. Config, state and break-request files are written to a temporary file and renamed into place, so a reader never sees half a file.
+Config and state files are version-tolerant: a file written by an older release loads cleanly (missing keys fall back to defaults), unknown keys from a newer release are ignored, and the daemon moves a config that does not parse to `config.toml.bak` and starts from defaults rather than crashing. On startup the daemon stamps the current `version` and rewrites the file so newly added sections appear after an upgrade. Config, state and request files are written to a temporary file and renamed into place, so a reader never sees half a file.
 
 Changing the daily budget during the day keeps the time already used: lowering 5h to 4h after 3h of use leaves 1h.
 
@@ -245,9 +331,9 @@ Declining grace (`lock.decline_enabled`, off by default) makes the relock grace 
 
 Maximum stint mode is an optional limit on *continuous* desktop time, independent of the daily budget. When enabled, LCT counts the current stint while the screen is unlocked. When the stint reaches `max_stint_minutes` (2 hours by default), LCT locks the screen and enforces a break: every unlock during the break gets the usual grace period and then relocks, until `min_break_minutes` (1 hour by default) of away time has accumulated. Staying away long enough on your own — a voluntary lock — also satisfies the break and resets the stint, so you are not forced to lock again if you have already taken a long enough break. Suspend time counts toward a break. The stint resets at local midnight along with the daily budget. Enable and tune it from the TUI.
 
-Runtime state is persisted in `~/.config/lct/state.json`. The daemon rewrites this state once per second so the overlay can render without owning policy.
+Runtime state is persisted in `~/.config/lct/state.json`. The daemon rewrites this state once per second so the overlay can render without owning policy. It is the only writer of that file: `extra_seconds` there is today's extra time, and `requests_done` holds the answers to the latest requests.
 
-The TUI's `Have a break now` action writes `~/.config/lct/break-request.json`. The daemon consumes and removes that request, locks the screen, and enforces the requested break duration using the same relock grace policy as automatic stint breaks.
+The TUI's `Have a break now` action (and `--break N`) sends a break request through `~/.config/lct/requests/`. The daemon takes the request, locks the screen, and enforces the requested break duration using the same relock grace policy as automatic stint breaks.
 
 ## Service
 
@@ -281,7 +367,7 @@ systemctl --user enable --now lct.service
 ## Runtime Behavior
 
 - Starts on user login through the user systemd service.
-- Resets the daily budget at local midnight.
+- Resets the daily budget at local midnight; extra time added for the day ends then too.
 - Counts down only while the screen is unlocked.
 - Treats long loop gaps as suspend/resume and does not charge the suspended time.
 - Persists remaining time to `state.json`.
