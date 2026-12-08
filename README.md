@@ -226,8 +226,8 @@ not there never leaves it "partly blocked":
 
 - **blocked**: every installed browser has the block;
 - **not blocked**: no location has any of it, installed or not;
-- **partly blocked**: anything else, for example a block made before Brave
-  was added, on a machine that has Brave. Run block again.
+- **partly blocked**: anything else, for example a Brave policy file
+  removed by hand. Run block again.
 
 Writing to `/etc` needs root, and this is the only thing in LCT that does.
 Run the commands as the normal user; they ask for root themselves (see
@@ -314,23 +314,27 @@ browser-gate test            # preview the notice a child sees
 ```
 
 Without `--browser`, the browser list is `[browsers].names` from
-`~/.config/lct/config.toml` (default `firefox chromium google-chrome
-brave-browser`; browsers that are not installed are skipped). State and log
-live in `~/.config/browser-gate/`. Closing running browsers uses a
-graceful `TERM` (`pkill -x`), so sessions are kept.
+`~/.config/lct/config.toml` (default: every supported browser). Browsers that
+are not installed are skipped. State and log live in
+`~/.config/browser-gate/`. Closing running browsers uses a graceful `TERM`
+(`pkill -x`), so sessions are kept.
 
-Names are the browser's `.desktop` name in `/usr/share/applications`. For
-the browsers LCT knows, the override, the process that is closed and the
-program that is started each use the right name:
+### Supported browsers
 
-| browser | name (`.desktop`) | also accepted | closes process | starts |
-|---------|-------------------|---------------|----------------|--------|
-| Firefox | `firefox` | | `firefox` | `/usr/bin/firefox` |
-| Chromium | `chromium` | `chromium-browser` | `chromium` | `/usr/bin/chromium` |
-| Google Chrome | `google-chrome` | `chrome`, `google-chrome-stable` | `chrome` | `/usr/bin/google-chrome-stable` |
-| Brave | `brave-browser` | `brave`, `brave-browser-stable` | `brave` | `/usr/bin/brave` |
+LCT supports these browsers, named by their `.desktop` name in
+`/usr/share/applications`. One table in `lct-common` (`browsers::KNOWN`)
+gives each one's paused launcher, the process that is closed, the program
+started when a stale launcher is clicked, and the YouTube policy location:
 
-Any other name (for example `librewolf`) is used for all three.
+| browser | name | closes process | starts | YouTube policy |
+|---------|------|----------------|--------|----------------|
+| Firefox | `firefox` | `firefox` | `/usr/bin/firefox` | `/etc/firefox/policies/policies.json` |
+| Chromium | `chromium` | `chromium` | `/usr/bin/chromium` | `/etc/chromium/policies/managed/` |
+| Google Chrome | `google-chrome` | `chrome` | `/usr/bin/google-chrome-stable` | `/etc/opt/chrome/policies/managed/` |
+| Brave | `brave-browser` | `brave` | `/usr/bin/brave` | `/etc/brave/policies/managed/` |
+
+Other names in the list are skipped. Adding a browser means adding a row to
+that table.
 
 ### Browser config
 
@@ -360,14 +364,11 @@ Overrides written by the gate are marked with a comment header and anything the
 user had there before is backed up to `*.browser-gate-backup` and restored on
 resume.
 
-A config that already lists browsers keeps its list: an upgrade never adds
-Brave (or any other browser) to it. To add Brave, open
-`Browsers > Set browser list` in the TUI, which ticks the browsers already
-listed and offers every known browser installed here (Firefox, Chromium,
-Google Chrome, Brave); tick Brave and press Enter. Or add `"brave-browser"`
-to `names` in `config.toml`. The TUI's current settings show installed
-browsers that the list leaves out. Without a `names` key, the default list
-above applies, which includes Brave.
+To choose the browsers, open `Browsers > Set browser list` in the TUI. It
+shows the supported browsers installed on this machine, with the ones in
+the list ticked: space ticks or unticks (for example Brave), Enter saves.
+Or edit `names` in `config.toml` (for Brave: `"brave-browser"`). Without a
+`names` key, every supported browser is in the list.
 
 ## Configuration
 

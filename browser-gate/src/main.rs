@@ -20,10 +20,10 @@ browser-gate: pause/resume browsers for a restricted account
 
 Aliases: disable|deny = off, enable|allow = on
 --browser NAME (repeatable) picks browsers; default is [browsers].names
-from ~/.config/lct/config.toml, or firefox chromium google-chrome
-brave-browser. NAME is the .desktop name; brave and chrome also work.
-Closing a browser ends its real process (brave-browser: brave,
-google-chrome: chrome).
+from ~/.config/lct/config.toml, or every known browser. Known browsers
+(NAME is the .desktop name; closing ends the process shown):
+  firefox (firefox), chromium (chromium), google-chrome (chrome),
+  brave-browser (brave). Other names are skipped.
 
 When a parent password is set (limit-computer-time-tui --set-password),
 'on', 'toggle' and a timed 'off N' while browsers are paused ask for it.

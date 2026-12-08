@@ -496,8 +496,8 @@ mod tests {
         fs::write(apps.join(format!("{desktop_id}.desktop")), "[Desktop Entry]\n").unwrap();
     }
 
-    /// What a v6 block left behind: every location but Brave's.
-    fn v6_block(paths: &PolicyPaths) {
+    /// Every location blocked except Brave's (its file removed by hand).
+    fn blocked_except_brave(paths: &PolicyPaths) {
         write(&paths.firefox, json!({"policies": {"WebsiteFilter": {"Block": FIREFOX_PATTERNS}}}));
         for dir in paths.chromium_dirs.iter().filter(|d| **d != brave_dir(paths)) {
             write(&dir.join(CHROMIUM_FILE), json!({"URLBlocklist": CHROMIUM_FILTERS}));
@@ -557,11 +557,11 @@ mod tests {
     fn status_counts_brave_only_when_brave_is_installed() {
         let (_dir, paths) = setup("yt-brave-status");
         install(&paths, "firefox");
-        v6_block(&paths);
+        blocked_except_brave(&paths);
         // Brave not installed: its missing entry does not matter.
         assert_eq!(status(&paths), BlockState::Blocked);
 
-        // Brave installed later: the old block no longer covers everything.
+        // Brave installed: it is not blocked, so the block is partial.
         install(&paths, "brave-browser");
         assert_eq!(status(&paths), BlockState::Partial);
         block(&paths).unwrap();
@@ -574,7 +574,7 @@ mod tests {
     fn brave_installed_by_its_launcher_alone_counts() {
         let (_dir, paths) = setup("yt-brave-bin");
         install(&paths, "firefox");
-        v6_block(&paths);
+        blocked_except_brave(&paths);
         let bin = paths.root.join("usr/bin");
         fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("brave"), "").unwrap();
@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn nothing_installed_asks_every_location() {
         let (_dir, paths) = setup("yt-none-installed");
-        v6_block(&paths);
+        blocked_except_brave(&paths);
         assert_eq!(status(&paths), BlockState::Partial);
     }
 

@@ -177,8 +177,8 @@ fn youtube_block_and_gated_unblock_on_a_temp_policy_root() {
 }
 
 /// Brave counts for the status only when it is installed (under the test
-/// root here): a block from before Brave was added is still "blocked" on a
-/// machine without Brave, and "partly blocked" once Brave is there.
+/// root here): with its entry missing, YouTube is "blocked" on a machine
+/// without Brave and "partly blocked" once Brave is there.
 #[test]
 fn youtube_status_counts_brave_only_when_installed() {
     let home = Home::new("youtube-brave");
@@ -192,7 +192,7 @@ fn youtube_status_counts_brave_only_when_installed() {
 
     let out = home.run(&["--block-youtube"], &policy);
     assert!(out.status.success(), "{}", stderr(&out));
-    // Take Brave's entry away, as if blocked by v6.
+    // Take Brave's entry away.
     let brave = root.join("etc/brave/policies/managed/lct-youtube.json");
     fs::remove_file(&brave).unwrap();
     assert!(status().contains("YouTube: blocked"), "{}", status());

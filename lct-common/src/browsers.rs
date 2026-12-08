@@ -1,17 +1,16 @@
-//! Browsers LCT knows by name.
+//! The browsers LCT supports, and the one place their names live.
 //!
-//! A browser has three different names that matter here, and they are not
-//! always the same: the `.desktop` id its menu entry uses (browser-gate
-//! writes its override under that name), the process name `pkill -x` sees
-//! when it runs (the real binary, not the wrapper script that started it),
-//! and the system policy location that blocks YouTube in it. Brave on Arch is
-//! `brave-browser.desktop`, runs as `brave` and reads
+//! A browser has three names that matter here, and they are not always the
+//! same: the `.desktop` id of its menu entry (the name used in the config,
+//! on the command line and for browser-gate's override), the process name
+//! `pkill -x` sees while it runs (the real binary, not the wrapper script
+//! that started it), and the system policy location that blocks YouTube in
+//! it. Brave on Arch is `brave-browser.desktop`, runs as `brave` and reads
 //! `/etc/brave/policies/managed/`; Google Chrome is `google-chrome.desktop`
 //! and runs as `chrome`.
 //!
-//! Names that are not in [`KNOWN`] keep the plain behaviour: the name is the
-//! `.desktop` id, the process name and the program in `/usr/bin`, and there
-//! is no YouTube policy for it.
+//! A name that is not in [`KNOWN`] is not a browser LCT handles: it is
+//! skipped wherever a list of names is read.
 
 use std::path::Path;
 
@@ -33,15 +32,13 @@ impl Policy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct KnownBrowser {
     /// Shown in the TUI picker.
     pub label: &'static str,
     /// `<desktop_id>.desktop` in `/usr/share/applications`. Config lists and
     /// `--browser` use this name.
     pub desktop_id: &'static str,
-    /// Other names a user may write for it; they mean `desktop_id`.
-    pub aliases: &'static [&'static str],
     /// Process names of the running browser, as `pkill -x` matches them.
     pub processes: &'static [&'static str],
     /// Programs in `/usr/bin` that start it; the first that exists is used.
@@ -53,7 +50,6 @@ pub const KNOWN: &[KnownBrowser] = &[
     KnownBrowser {
         label: "Firefox",
         desktop_id: "firefox",
-        aliases: &[],
         processes: &["firefox"],
         launchers: &["firefox"],
         policy: Policy::Firefox("etc/firefox/policies/policies.json"),
@@ -61,15 +57,13 @@ pub const KNOWN: &[KnownBrowser] = &[
     KnownBrowser {
         label: "Chromium",
         desktop_id: "chromium",
-        aliases: &["chromium-browser"],
         processes: &["chromium"],
-        launchers: &["chromium", "chromium-browser"],
+        launchers: &["chromium"],
         policy: Policy::Managed("etc/chromium/policies/managed"),
     },
     KnownBrowser {
         label: "Google Chrome",
         desktop_id: "google-chrome",
-        aliases: &["chrome", "google-chrome-stable"],
         processes: &["chrome"],
         launchers: &["google-chrome-stable", "google-chrome"],
         policy: Policy::Managed("etc/opt/chrome/policies/managed"),
@@ -77,45 +71,38 @@ pub const KNOWN: &[KnownBrowser] = &[
     KnownBrowser {
         label: "Brave",
         desktop_id: "brave-browser",
-        aliases: &["brave", "brave-browser-stable"],
         processes: &["brave"],
-        launchers: &["brave", "brave-browser", "brave-browser-stable"],
+        launchers: &["brave", "brave-browser"],
         policy: Policy::Managed("etc/brave/policies/managed"),
     },
 ];
 
-/// The browser list used when the config has none.
-pub const DEFAULT_NAMES: [&str; 4] = ["firefox", "chromium", "google-chrome", "brave-browser"];
+/// The browser list when the config has none: every known browser.
+pub fn default_names() -> Vec<String> {
+    KNOWN.iter().map(|b| b.desktop_id.to_string()).collect()
+}
 
-/// The known browser `name` refers to, by `.desktop` id or alias.
-pub fn find(name: &str) -> Option<&'static KnownBrowser> {
+/// Every known `.desktop` id, for messages.
+pub fn known_names() -> String {
     KNOWN
         .iter()
-        .find(|b| b.desktop_id == name || b.aliases.contains(&name))
+        .map(|b| b.desktop_id)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-/// The `.desktop` id for `name`: the known browser's id, else `name` itself.
-pub fn desktop_id(name: &str) -> &str {
-    find(name).map_or(name, |b| b.desktop_id)
+/// The known browser with this `.desktop` id.
+pub fn find(desktop_id: &str) -> Option<&'static KnownBrowser> {
+    KNOWN.iter().find(|b| b.desktop_id == desktop_id)
 }
 
-/// Process names to close for `name`: the known browser's, else `name`.
-pub fn processes(name: &str) -> Vec<&str> {
-    find(name).map_or_else(|| vec![name], |b| b.processes.to_vec())
-}
-
-/// Programs (names in `/usr/bin`) that start `name`, in order of preference.
-pub fn launchers(name: &str) -> Vec<&str> {
-    find(name).map_or_else(|| vec![name], |b| b.launchers.to_vec())
-}
-
-/// `names` as `.desktop` ids, in order, each once.
-pub fn canonical(names: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for name in names {
-        let id = desktop_id(name);
-        if !out.iter().any(|n| n == id) {
-            out.push(id.to_string());
+/// The known browsers among `names`, in order, each once. Other names are
+/// skipped.
+pub fn resolve(names: &[String]) -> Vec<&'static KnownBrowser> {
+    let mut out: Vec<&'static KnownBrowser> = Vec::new();
+    for browser in names.iter().filter_map(|n| find(n)) {
+        if !out.contains(&browser) {
+            out.push(browser);
         }
     }
     out
@@ -150,64 +137,56 @@ mod tests {
     }
 
     #[test]
-    fn brave_desktop_id_maps_to_the_brave_process_and_its_policy_dir() {
+    fn brave_browser_maps_to_the_brave_process_and_its_policy_dir() {
         let brave = find("brave-browser").unwrap();
         assert_eq!(brave.processes, ["brave"]);
-        assert_eq!(processes("brave-browser"), ["brave"]);
-        assert_eq!(launchers("brave-browser")[0], "brave");
+        assert_eq!(brave.launchers[0], "brave");
         assert_eq!(brave.policy, Policy::Managed("etc/brave/policies/managed"));
-        // The alias a user may type means the same browser.
-        assert_eq!(desktop_id("brave"), "brave-browser");
-        assert_eq!(processes("brave"), ["brave"]);
     }
 
     #[test]
-    fn chrome_desktop_id_maps_to_the_chrome_process() {
-        assert_eq!(processes("google-chrome"), ["chrome"]);
-        assert_eq!(desktop_id("chrome"), "google-chrome");
-        assert_eq!(
-            find("google-chrome").unwrap().policy.path(),
-            "etc/opt/chrome/policies/managed"
-        );
+    fn google_chrome_maps_to_the_chrome_process() {
+        let chrome = find("google-chrome").unwrap();
+        assert_eq!(chrome.processes, ["chrome"]);
+        assert_eq!(chrome.policy.path(), "etc/opt/chrome/policies/managed");
     }
 
     #[test]
-    fn firefox_and_chromium_keep_one_name_for_everything() {
+    fn firefox_and_chromium_use_one_name_for_everything() {
         for name in ["firefox", "chromium"] {
-            assert_eq!(desktop_id(name), name);
-            assert_eq!(processes(name), [name]);
-            assert_eq!(launchers(name)[0], name);
+            let browser = find(name).unwrap();
+            assert_eq!(browser.processes, [name]);
+            assert_eq!(browser.launchers, [name]);
         }
     }
 
     #[test]
-    fn unknown_names_keep_the_plain_behaviour() {
-        assert!(find("librewolf").is_none());
-        assert_eq!(desktop_id("librewolf"), "librewolf");
-        assert_eq!(processes("librewolf"), ["librewolf"]);
-        assert_eq!(launchers("librewolf"), ["librewolf"]);
+    fn only_desktop_ids_name_a_browser() {
+        for name in ["brave", "chrome", "librewolf", "", "../firefox"] {
+            assert!(find(name).is_none(), "{name}");
+        }
     }
 
     #[test]
-    fn canonical_lists_use_desktop_ids_once() {
+    fn resolve_keeps_known_browsers_once_in_order() {
+        let found: Vec<_> = resolve(&names(&[
+            "brave-browser",
+            "librewolf",
+            "firefox",
+            "brave-browser",
+        ]))
+        .iter()
+        .map(|b| b.desktop_id)
+        .collect();
+        assert_eq!(found, ["brave-browser", "firefox"]);
+    }
+
+    #[test]
+    fn default_list_is_every_known_browser() {
         assert_eq!(
-            canonical(&names(&[
-                "firefox",
-                "brave",
-                "brave-browser",
-                "chrome",
-                "librewolf"
-            ])),
-            names(&["firefox", "brave-browser", "google-chrome", "librewolf"])
+            default_names(),
+            names(&["firefox", "chromium", "google-chrome", "brave-browser"])
         );
-    }
-
-    #[test]
-    fn every_default_is_a_known_desktop_id() {
-        for name in DEFAULT_NAMES {
-            assert_eq!(find(name).map(|b| b.desktop_id), Some(name));
-        }
-        assert!(DEFAULT_NAMES.contains(&"brave-browser"));
     }
 
     #[test]

@@ -24,9 +24,6 @@ pub const DEFAULT_RECOVERY_SECONDS: u64 = 60;
 pub const DEFAULT_MAX_STINT_MINUTES: u64 = 120;
 pub const DEFAULT_MIN_BREAK_MINUTES: u64 = 60;
 pub const DEFAULT_BROWSER_QUICK_MINUTES: u64 = 5;
-/// The browser list when the config has none. A config that lists browsers
-/// keeps its own list: new browsers are never added to it silently.
-pub const DEFAULT_BROWSERS: [&str; 4] = crate::browsers::DEFAULT_NAMES;
 
 fn default_config_version() -> u32 {
     CONFIG_VERSION
@@ -61,8 +58,9 @@ fn default_min_break_minutes() -> u64 {
 fn default_browser_mode() -> String {
     "off".to_string()
 }
+/// Every browser in the known-browser table.
 pub fn default_browser_names() -> Vec<String> {
-    DEFAULT_BROWSERS.iter().map(|s| s.to_string()).collect()
+    crate::browsers::default_names()
 }
 fn default_browser_quick_minutes() -> u64 {
     DEFAULT_BROWSER_QUICK_MINUTES

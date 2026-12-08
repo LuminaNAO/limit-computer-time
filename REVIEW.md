@@ -308,44 +308,39 @@ right for Firefox and Chromium only. Brave on Arch is
 `brave-browser.desktop`, `/usr/bin/brave` (a wrapper script) and runs as the
 process `brave` (`/opt/brave-bin/brave`); Google Chrome is
 `google-chrome.desktop`, `/usr/bin/google-chrome-stable` and runs as
-`chrome`. With the old code, closing Brave would have run
-`pkill -x brave-browser` and closed nothing.
+`chrome`. Closing Brave by its `.desktop` name would have closed nothing.
 
-Fix: one known-browser table, `lct_common::browsers::KNOWN`, with per browser
-the label, `.desktop` id, accepted aliases, process names, launchers in
-`/usr/bin` and policy location. Everything reads it:
+Fix: one known-browser table, `lct_common::browsers::KNOWN`, is the single
+source of truth: per browser the label, `.desktop` id, process names,
+launchers in `/usr/bin` and policy location. There is no separate path for
+names outside it; such names are skipped.
 
 - YouTube: `PolicyPaths::under` builds the Firefox file and the managed
   directories (Chromium, Chrome, Brave `/etc/brave/policies/managed`) from
   the table. Same merge rules, same `lct-youtube.json` file, same writable
-  probe (which now includes the Brave directory), same sudo path: the
-  elevated step is still only `--elevated-block-youtube` /
+  probe (now including the Brave directory), same sudo path: the elevated
+  step is still only `--elevated-block-youtube` /
   `--elevated-unblock-youtube` with no other arguments; the only new root
   write is the extra directory.
 - Status rule: block and unblock write every location; status counts only
   installed browsers (menu entry in `usr/share/applications` or a launcher
   in `usr/bin`, under the policy root), so a browser that is not installed
-  never leaves it "partly blocked". "Not blocked" still means no entry
-  anywhere, so "already not blocked" never skips an unblock that has
-  something to remove. With no known browser installed, every location
-  counts.
-- browser-gate: names are `.desktop` ids; aliases (`brave`, `chrome`) are
-  mapped to them, so the override is `brave-browser.desktop` either way.
-  Closing signals the table's process names (`brave`, `chrome`), for every
-  listed browser as before. Self-heal launches the first existing launcher
-  from the table, still only from `/usr/bin`. Unknown names keep the old
-  one-name behaviour. The `pkill` program is a field on `Gate` (None in
-  unit tests, a logging stand-in in the close tests), so no test signals a
-  real process.
-- Default list (no `names` key): `firefox chromium google-chrome
-  brave-browser`. A config with a `names` list keeps it; Brave is never
-  added silently. The TUI's "Set browser list" ticks the listed browsers
-  and offers every installed known browser (Brave included) to tick, then
-  takes other names as text. The settings screen lists installed browsers
-  the list leaves out.
-- Text: TUI help and the YouTube question name Brave; browser-gate help
-  names the defaults and the process mapping; README documents the table,
-  the status rule and how to add Brave to an existing list.
+  never leaves it "partly blocked". "Not blocked" means no entry anywhere,
+  so "already not blocked" never skips an unblock that has something to
+  remove. With no known browser installed, every location counts.
+- browser-gate works on table entries: the override is
+  `<desktop_id>.desktop`, closing signals the table's process names
+  (`brave`, `chrome`), self-heal starts the first existing launcher from
+  the table (only from `/usr/bin`, only for a known browser with a system
+  `.desktop` file). The `pkill` program is a field on `Gate` (None in unit
+  tests, a logging stand-in in the close tests), so no test signals a real
+  process.
+- Default list (no `names` key): every table entry, `firefox chromium
+  google-chrome brave-browser`. A v6 config loads as it is: its `names`
+  are read through the table like any list.
+- TUI "Set browser list" is a tick list of the known browsers installed
+  here, the listed ones ticked. Help texts name Brave; browser-gate help
+  lists the table.
 
 No new gate or elevation: browser-gate's password rules (`loosens`) and the
 TUI's root items are unchanged (`only_the_youtube_toggle_may_elevate`
@@ -354,22 +349,26 @@ still passes).
 ### Tests
 
 - `browsers`: brave-browser -> process `brave`, launcher `brave`, policy
-  dir; alias `brave` -> `brave-browser`; google-chrome -> `chrome`; firefox
-  and chromium unchanged; unknown names unchanged; canonical lists; every
-  default is a known id; installed detection by menu entry or launcher.
+  dir; google-chrome -> `chrome`; firefox and chromium one name; only
+  `.desktop` ids name a browser; resolve keeps known browsers once in
+  order; default list is the table; installed detection by menu entry or
+  launcher.
 - `youtube` (temp `LCT_POLICY_ROOT`): Brave dir is written, merged into an
   existing `URLBlocklist` file with other keys and files untouched, and
-  restored exactly on unblock; status with Brave not installed (a v6-style
-  block is "blocked"), then installed ("partly blocked" until blocked
-  again); Brave found by launcher alone; only Brave installed; leftover
+  restored exactly on unblock; status with Brave not installed ignores its
+  missing entry, with Brave installed reports "partly blocked" until
+  blocked again; Brave found by launcher alone; only Brave installed;
   entries of a browser that is not installed are still unblocked; nothing
   installed counts everything; unreadable Brave dir is "unknown".
-- browser-gate: pausing `brave-browser` or `brave` writes
-  `brave-browser.desktop` with every `Exec=` through the guard and resume
-  removes it; close runs `pkill -TERM -x brave` (fake pkill that logs and
-  signals nothing); `--keep` runs no pkill; unknown names close by their own
-  name; launcher lookup.
-- TUI: default list includes Brave, an explicit list does not gain it, the
-  picker offers installed Brave unticked for an old list and keeps typed
-  names; CLI block/unblock writes and removes the Brave file; CLI status
-  with and without Brave installed under the test root.
+- browser-gate: pause writes `brave-browser.desktop` with every `Exec=`
+  through the guard and resume removes it; unknown and not-installed names
+  are skipped; a list with nothing installed is refused naming the known
+  browsers; close runs `pkill -TERM -x` firefox, brave, chrome (fake pkill
+  that logs and signals nothing); `--keep` runs no pkill; self-heal refuses
+  unknown, not-installed and path names; a v6 config.toml (explicit list
+  without Brave) loads without being reset and its browsers pause and
+  resume.
+- TUI: default list is every known browser; the picker offers the
+  installed known browsers with the listed ones ticked; CLI block/unblock
+  writes and removes the Brave file; CLI status with and without Brave
+  installed.
