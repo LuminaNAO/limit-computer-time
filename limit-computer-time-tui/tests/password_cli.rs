@@ -154,6 +154,8 @@ fn youtube_block_and_gated_unblock_on_a_temp_policy_root() {
     assert!(root
         .join("etc/chromium/policies/managed/lct-youtube.json")
         .exists());
+    let brave = root.join("etc/brave/policies/managed/lct-youtube.json");
+    assert!(fs::read_to_string(&brave).unwrap().contains("youtube.com"));
     let out = home.run(&["--youtube-status"], &policy);
     assert!(String::from_utf8_lossy(&out.stdout).contains("YouTube: blocked"));
 
@@ -171,6 +173,36 @@ fn youtube_block_and_gated_unblock_on_a_temp_policy_root() {
     assert!(!root
         .join("etc/chromium/policies/managed/lct-youtube.json")
         .exists());
+    assert!(!brave.exists());
+}
+
+/// Brave counts for the status only when it is installed (under the test
+/// root here): a block from before Brave was added is still "blocked" on a
+/// machine without Brave, and "partly blocked" once Brave is there.
+#[test]
+fn youtube_status_counts_brave_only_when_installed() {
+    let home = Home::new("youtube-brave");
+    let root = home.0.join("policy-root");
+    let root_str = root.to_str().unwrap().to_string();
+    let policy = [("LCT_POLICY_ROOT", root_str.as_str())];
+    let status = || String::from_utf8_lossy(&home.run(&["--youtube-status"], &policy).stdout).into_owned();
+    let apps = root.join("usr/share/applications");
+    fs::create_dir_all(&apps).unwrap();
+    fs::write(apps.join("firefox.desktop"), "").unwrap();
+
+    let out = home.run(&["--block-youtube"], &policy);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // Take Brave's entry away, as if blocked by v6.
+    let brave = root.join("etc/brave/policies/managed/lct-youtube.json");
+    fs::remove_file(&brave).unwrap();
+    assert!(status().contains("YouTube: blocked"), "{}", status());
+
+    fs::write(apps.join("brave-browser.desktop"), "").unwrap();
+    assert!(status().contains("YouTube: partly blocked"), "{}", status());
+    let out = home.run(&["--block-youtube"], &policy);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(brave.exists());
+    assert!(status().contains("YouTube: blocked"), "{}", status());
 }
 
 /// Without a terminal there is nowhere for sudo to ask: the command stops

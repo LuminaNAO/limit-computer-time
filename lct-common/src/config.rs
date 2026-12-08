@@ -24,7 +24,9 @@ pub const DEFAULT_RECOVERY_SECONDS: u64 = 60;
 pub const DEFAULT_MAX_STINT_MINUTES: u64 = 120;
 pub const DEFAULT_MIN_BREAK_MINUTES: u64 = 60;
 pub const DEFAULT_BROWSER_QUICK_MINUTES: u64 = 5;
-pub const DEFAULT_BROWSERS: [&str; 2] = ["firefox", "chromium"];
+/// The browser list when the config has none. A config that lists browsers
+/// keeps its own list: new browsers are never added to it silently.
+pub const DEFAULT_BROWSERS: [&str; 4] = crate::browsers::DEFAULT_NAMES;
 
 fn default_config_version() -> u32 {
     CONFIG_VERSION

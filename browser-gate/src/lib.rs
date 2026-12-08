@@ -8,6 +8,12 @@
 //!
 //! Paused browsers stay visible (renamed `... (paused)`) and show a short
 //! notice when clicked, which is kinder to a child than icons vanishing.
+//!
+//! Browser names are `.desktop` ids. For browsers in
+//! [`lct_common::browsers::KNOWN`] the override, the process that is closed
+//! and the program that is launched each use the right name (Brave:
+//! `brave-browser.desktop`, process `brave`, `/usr/bin/brave`); any other
+//! name is used for all three.
 
 use std::fs;
 use std::io::Write;
@@ -18,6 +24,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use chrono::Local;
+use lct_common::browsers;
 use lct_common::state::unix_now;
 
 pub const MARKER: &str = "# browser-gate: generated override — delete this file to re-enable";
@@ -123,9 +130,12 @@ impl GateStatus {
 
 pub struct Gate {
     pub paths: GatePaths,
-    /// Close browsers, rebuild the KDE menu cache, start the auto-resume
-    /// sleeper and play sounds. Off in tests so they touch only temp files.
+    /// Rebuild the KDE menu cache, start the auto-resume sleeper, launch
+    /// browsers and play sounds. Off in tests so they touch only temp files.
     pub desktop_effects: bool,
+    /// The `pkill` used to close running browsers (resolved through `PATH`),
+    /// or None to never close anything. Tests point it at a stand-in.
+    pub pkill: Option<PathBuf>,
 }
 
 impl Gate {
@@ -133,6 +143,7 @@ impl Gate {
         Ok(Self {
             paths: GatePaths::new()?,
             desktop_effects: true,
+            pkill: Some(PathBuf::from("pkill")),
         })
     }
 
@@ -167,19 +178,23 @@ impl Gate {
     }
 
     fn override_path(&self, browser: &str) -> PathBuf {
-        self.paths.apps.join(format!("{browser}.desktop"))
+        self.paths
+            .apps
+            .join(format!("{}.desktop", browsers::desktop_id(browser)))
     }
 
     fn system_entry(&self, browser: &str) -> PathBuf {
-        self.paths.system_apps.join(format!("{browser}.desktop"))
+        self.paths
+            .system_apps
+            .join(format!("{}.desktop", browsers::desktop_id(browser)))
     }
 
-    /// The browsers from `names` that have a system `.desktop` file.
+    /// The browsers from `names` that have a system `.desktop` file, as
+    /// `.desktop` ids (`brave` becomes `brave-browser`), each once.
     pub fn installed(&self, names: &[String]) -> Vec<String> {
-        names
-            .iter()
+        browsers::canonical(names)
+            .into_iter()
             .filter(|n| is_plain_name(n) && self.system_entry(n).exists())
-            .cloned()
             .collect()
     }
 
@@ -313,8 +328,8 @@ impl Gate {
         self.state_set("off")?;
         self.refresh_menu_cache();
 
-        if !keep && self.desktop_effects {
-            let closed = close_running(names);
+        if !keep {
+            let closed = self.close_running(&browsers::canonical(names));
             if !closed.is_empty() {
                 self.log(&format!("closed running: {}", closed.join(" ")));
             }
@@ -399,10 +414,7 @@ impl Gate {
         if !is_plain_name(which) || !self.system_entry(which).exists() {
             bail!("refusing to launch {which}: it has no system .desktop entry");
         }
-        let bin = Path::new(LAUNCH_DIR).join(which);
-        if !bin.exists() {
-            bail!("{} is not installed", bin.display());
-        }
+        let bin = self.launcher(which)?;
         if !self.desktop_effects {
             return Ok(());
         }
@@ -457,6 +469,48 @@ impl Gate {
             .spawn();
     }
 
+    /// The program in [`LAUNCH_DIR`] that starts `which`: the first of its
+    /// known launchers that exists (`brave-browser` starts `/usr/bin/brave`),
+    /// or `which` itself for a browser that is not in the table.
+    fn launcher(&self, which: &str) -> Result<PathBuf> {
+        let candidates = browsers::launchers(which);
+        candidates
+            .iter()
+            .filter(|name| is_plain_name(name))
+            .map(|name| Path::new(LAUNCH_DIR).join(name))
+            .find(|bin| bin.exists())
+            .with_context(|| {
+                format!("{which} is not installed (looked for {} in {LAUNCH_DIR})", candidates.join(", "))
+            })
+    }
+
+    /// `pkill -TERM -x` the processes of each browser (a graceful close
+    /// keeps the session). The process name comes from the known-browser
+    /// table: closing `brave-browser` ends the `brave` process. Returns the
+    /// browsers that had something to close.
+    fn close_running(&self, names: &[String]) -> Vec<String> {
+        let Some(pkill) = &self.pkill else {
+            return Vec::new();
+        };
+        names
+            .iter()
+            .filter(|browser| {
+                let mut any = false;
+                for process in browsers::processes(browser) {
+                    any |= Command::new(pkill)
+                        .args(["-TERM", "-x", process])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                }
+                any
+            })
+            .cloned()
+            .collect()
+    }
+
     fn refresh_menu_cache(&self) {
         if !self.desktop_effects {
             return;
@@ -493,23 +547,6 @@ fn same_content(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a.trim() == b.trim(),
         _ => false,
     }
-}
-
-/// `pkill -TERM -x` each browser (a graceful close keeps the session).
-fn close_running(names: &[String]) -> Vec<String> {
-    names
-        .iter()
-        .filter(|name| {
-            Command::new("pkill")
-                .args(["-TERM", "-x", name.as_str()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        })
-        .cloned()
-        .collect()
 }
 
 fn chime() {
@@ -560,7 +597,37 @@ mod tests {
         Gate {
             paths: GatePaths::under(&root.join("config"), &root.join("data"), &system),
             desktop_effects: false,
+            pkill: None,
         }
+    }
+
+    /// Install Brave the way its Arch package does: the menu entry is
+    /// `brave-browser.desktop`, the program is `brave`.
+    fn install_brave(gate: &Gate) {
+        fs::write(
+            gate.paths.system_apps.join("brave-browser.desktop"),
+            "[Desktop Entry]\nName=Brave\nStartupWMClass=brave-browser\nTryExec=brave\nExec=brave %U\n\n\
+             [Desktop Action new-private-window]\nName=New Incognito Window\nExec=brave --incognito\n",
+        )
+        .unwrap();
+    }
+
+    /// A `pkill` stand-in that only logs its arguments and says "matched"
+    /// for the process names in `matches`. Nothing real is ever signalled.
+    fn fake_pkill(dir: &TempDir, matches: &[&str]) -> (PathBuf, PathBuf) {
+        let script = dir.path().join("fake-pkill");
+        let log = dir.path().join("pkill.log");
+        let names = matches.join(" ");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nfor n in {names}; do [ \"$3\" = \"$n\" ] && exit 0; done\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        (script, log)
     }
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -664,6 +731,85 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("refusing"));
+    }
+
+    #[test]
+    fn brave_is_paused_through_its_desktop_id_and_resumed() {
+        let dir = TempDir::new("gate-brave");
+        let gate = gate(&dir);
+        install_brave(&gate);
+        // Both the desktop id and the program name select Brave.
+        for list in [names(&["firefox", "brave-browser"]), names(&["firefox", "brave"])] {
+            let status = gate.pause(&list, None, true, "bg").unwrap();
+            assert_eq!(status.blocked, names(&["firefox", "brave-browser"]));
+            assert_eq!(status.state, GateState::Off);
+            let written = fs::read_to_string(gate.paths.apps.join("brave-browser.desktop")).unwrap();
+            assert!(written.starts_with(MARKER));
+            assert!(written.contains("Name=Brave (paused)"));
+            assert!(written.contains("StartupWMClass=brave-browser"));
+            let guard = gate.paths.guard.display().to_string();
+            assert_eq!(
+                written.lines().filter(|l| l.starts_with("Exec=")).collect::<Vec<_>>(),
+                [format!("Exec={guard} brave-browser %u"), format!("Exec={guard} brave-browser %u")]
+            );
+            assert!(!gate.paths.apps.join("brave.desktop").exists());
+
+            let status = gate.resume(&list).unwrap();
+            assert_eq!(status.state, GateState::On);
+            assert!(!gate.paths.apps.join("brave-browser.desktop").exists());
+        }
+    }
+
+    #[test]
+    fn closing_brave_signals_the_brave_process() {
+        let dir = TempDir::new("gate-brave-close");
+        let mut gate = gate(&dir);
+        install_brave(&gate);
+        let (pkill, log) = fake_pkill(&dir, &["brave"]);
+        gate.pkill = Some(pkill);
+
+        gate.pause(&names(&["firefox", "brave-browser", "notinstalled"]), None, false, "bg")
+            .unwrap();
+        let calls = fs::read_to_string(&log).unwrap();
+        assert_eq!(calls, "-TERM -x firefox\n-TERM -x brave\n-TERM -x notinstalled\n");
+        let gate_log = fs::read_to_string(&gate.paths.log).unwrap();
+        assert!(gate_log.contains("closed running: brave-browser"), "{gate_log}");
+    }
+
+    #[test]
+    fn keep_closes_nothing() {
+        let dir = TempDir::new("gate-keep");
+        let mut gate = gate(&dir);
+        install_brave(&gate);
+        let (pkill, log) = fake_pkill(&dir, &["brave"]);
+        gate.pkill = Some(pkill);
+        gate.pause(&names(&["brave-browser"]), None, true, "bg").unwrap();
+        assert!(!log.exists());
+    }
+
+    #[test]
+    fn unknown_browser_is_closed_by_its_own_name() {
+        let dir = TempDir::new("gate-unknown-close");
+        let mut gate = gate(&dir);
+        let (pkill, log) = fake_pkill(&dir, &[]);
+        gate.pkill = Some(pkill);
+        gate.pause(&names(&["librewolf"]), None, false, "bg").unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "-TERM -x librewolf\n");
+    }
+
+    #[test]
+    fn known_browsers_launch_their_own_program() {
+        let dir = TempDir::new("gate-launcher");
+        let gate = gate(&dir);
+        install_brave(&gate);
+        // Whatever is installed here, brave-browser never looks for
+        // /usr/bin/brave-browser first, and unknown names use their own name.
+        let err = gate.launcher("nope-browser").unwrap_err().to_string();
+        assert!(err.contains("nope-browser"), "{err}");
+        match gate.launcher("brave-browser") {
+            Ok(bin) => assert!(bin.starts_with(LAUNCH_DIR), "{}", bin.display()),
+            Err(e) => assert!(e.to_string().contains("brave, brave-browser"), "{e}"),
+        }
     }
 
     #[test]

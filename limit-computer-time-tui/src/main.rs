@@ -6,8 +6,9 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use dialoguer::{Confirm, FuzzySelect, Input, Select};
+use dialoguer::{Confirm, FuzzySelect, Input, MultiSelect, Select};
 
+use lct_common::browsers::{self, KnownBrowser};
 use lct_common::config::{parse_hhmm, BrowserConfig, Config, MAX_DAILY_MINUTES};
 use lct_common::desktop::{find_binary, lock_screen, play_alarm, speak, which};
 use lct_common::elevate::{self, Plan, Refused, Sudo, SystemSudo};
@@ -29,7 +30,7 @@ limit-computer-time-tui: configure Limit Computer Time
   limit-computer-time-tui                     open the menu
   limit-computer-time-tui --set-password      set or change the parent password
   limit-computer-time-tui --unset-password    remove the parent password
-  limit-computer-time-tui --block-youtube     block YouTube in Firefox/Chromium/Chrome (root: asks for sudo)
+  limit-computer-time-tui --block-youtube     block YouTube in Firefox/Chromium/Chrome/Brave (root: asks for sudo)
   limit-computer-time-tui --unblock-youtube   remove that block (the password, then root: asks for sudo)
   limit-computer-time-tui --youtube-status    show whether YouTube is blocked
   limit-computer-time-tui --status            time left today, break, browsers
@@ -381,7 +382,7 @@ impl YoutubeChange {
 
     fn question(self) -> &'static str {
         match self {
-            YoutubeChange::Block => "Block YouTube in Firefox, Chromium and Chrome?",
+            YoutubeChange::Block => "Block YouTube in Firefox, Chromium, Chrome and Brave?",
             YoutubeChange::Unblock => "Unblock YouTube?",
         }
     }
@@ -1003,6 +1004,13 @@ fn print_current_settings(cfg: &Config) {
         );
         let gate = gate_status(&cfg.browsers);
         println!("  Browsers now: {}", gate.summary());
+        let missing = installed_but_not_listed(&cfg.browsers.names);
+        if !missing.is_empty() {
+            println!(
+                "  Not in the browser list: {} (add with Browsers > Set browser list)",
+                missing.join(" ")
+            );
+        }
         if cfg.browsers.relock_temp_minutes > 0 {
             println!(
                 "  Expiry resume: browsers back after {}",
@@ -1202,21 +1210,32 @@ fn set_browser_behaviour(cfg: &mut Config) -> Result<()> {
     Ok(())
 }
 
+/// Menu: pick from the known browsers installed here (Firefox, Chromium,
+/// Google Chrome, Brave), then type any other names. A config that already
+/// lists browsers keeps them; nothing is added without being picked.
 fn set_browser_list(cfg: &mut Config) -> Result<()> {
     println!("\nCurrently configured browsers: {}", cfg.browsers.names.join(" "));
-    println!("Enter browser names separated by spaces (e.g. firefox chromium).");
-    println!("Names must match a .desktop file in /usr/share/applications.");
+    let picker = BrowserPicker::new(&cfg.browsers.names, &browsers::installed(Path::new("/")));
 
+    let picked = if picker.items.is_empty() {
+        println!("No known browser (Firefox, Chromium, Google Chrome, Brave) is installed.");
+        Vec::new()
+    } else {
+        MultiSelect::new()
+            .with_prompt("Browsers to pause (space toggles, enter accepts)")
+            .items(picker.labels())
+            .defaults(&picker.checked())
+            .interact()?
+    };
+
+    println!("Other browsers: their .desktop names in /usr/share/applications, separated by spaces.");
     let raw: String = Input::new()
-        .with_prompt("Browser list")
-        .default(cfg.browsers.names.join(" "))
+        .with_prompt("Other browsers (empty for none)")
+        .default(picker.others.join(" "))
+        .allow_empty(true)
         .interact_text()?;
 
-    let names: Vec<String> = raw
-        .split_whitespace()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let names = picker.result(&picked, &raw);
     if names.is_empty() {
         anyhow::bail!("browser list cannot be empty");
     }
@@ -1231,6 +1250,83 @@ fn set_browser_list(cfg: &mut Config) -> Result<()> {
     sync_browser_lock(cfg)?;
     println!("Browser list set to: {}", cfg.browsers.names.join(" "));
     Ok(())
+}
+
+/// The choices behind "Set browser list".
+struct BrowserPicker {
+    /// Known browsers to tick: the installed ones and any already
+    /// configured, in table order.
+    items: Vec<(&'static KnownBrowser, bool)>,
+    /// Configured names that are not known browsers (kept as typed).
+    others: Vec<String>,
+    /// Known browsers already configured.
+    configured: Vec<&'static str>,
+}
+
+impl BrowserPicker {
+    fn new(configured: &[String], installed: &[&'static KnownBrowser]) -> Self {
+        let configured_ids: Vec<&'static str> = configured
+            .iter()
+            .filter_map(|n| browsers::find(n))
+            .map(|b| b.desktop_id)
+            .collect();
+        let items = browsers::KNOWN
+            .iter()
+            .filter(|b| {
+                installed.iter().any(|i| i.desktop_id == b.desktop_id)
+                    || configured_ids.contains(&b.desktop_id)
+            })
+            .map(|b| (b, installed.iter().any(|i| i.desktop_id == b.desktop_id)))
+            .collect();
+        let others = browsers::canonical(configured)
+            .into_iter()
+            .filter(|n| browsers::find(n).is_none())
+            .collect();
+        Self {
+            items,
+            others,
+            configured: configured_ids,
+        }
+    }
+
+    fn labels(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .map(|(b, installed)| {
+                let note = if *installed { "" } else { ", not installed" };
+                format!("{} ({}{note})", b.label, b.desktop_id)
+            })
+            .collect()
+    }
+
+    /// Ticked to start with: what the config already lists.
+    fn checked(&self) -> Vec<bool> {
+        self.items
+            .iter()
+            .map(|(b, _)| self.configured.contains(&b.desktop_id))
+            .collect()
+    }
+
+    /// The new list: the picked known browsers, then the typed names.
+    fn result(&self, picked: &[usize], typed: &str) -> Vec<String> {
+        let mut names: Vec<String> = picked
+            .iter()
+            .filter_map(|&i| self.items.get(i))
+            .map(|(b, _)| b.desktop_id.to_string())
+            .collect();
+        names.extend(typed.split_whitespace().map(str::to_string));
+        browsers::canonical(&names)
+    }
+}
+
+/// Known browsers installed here that the browser list leaves out.
+fn installed_but_not_listed(names: &[String]) -> Vec<&'static str> {
+    let listed = browsers::canonical(names);
+    browsers::installed(Path::new("/"))
+        .into_iter()
+        .map(|b| b.desktop_id)
+        .filter(|id| !listed.iter().any(|n| n == id))
+        .collect()
 }
 
 fn plasma_app_exists(name: &str) -> bool {
@@ -2408,8 +2504,47 @@ max_stint_minutes = 60
         // defaults fill in
         assert!(!cfg.browsers.enabled);
         assert_eq!(cfg.browsers.mode, "off");
-        assert_eq!(cfg.browsers.names, vec!["firefox".to_string(), "chromium".to_string()]);
+        assert_eq!(cfg.browsers.names, ["firefox", "chromium", "google-chrome", "brave-browser"]);
         assert!(cfg.browsers.pause_on_break);
+    }
+
+    #[test]
+    fn an_explicit_browser_list_does_not_gain_brave() {
+        let cfg = Config::from_toml("[browsers]\nnames = [\"firefox\", \"chromium\"]\n").unwrap();
+        assert_eq!(cfg.browsers.names, ["firefox", "chromium"]);
+    }
+
+    fn known(ids: &[&str]) -> Vec<&'static KnownBrowser> {
+        ids.iter().map(|id| browsers::find(id).unwrap()).collect()
+    }
+
+    #[test]
+    fn browser_picker_offers_installed_brave_unticked_for_an_old_list() {
+        let configured = vec!["firefox".to_string(), "chromium".to_string(), "librewolf".to_string()];
+        let picker = BrowserPicker::new(&configured, &known(&["firefox", "chromium", "brave-browser"]));
+        assert_eq!(
+            picker.labels(),
+            ["Firefox (firefox)", "Chromium (chromium)", "Brave (brave-browser)"]
+        );
+        assert_eq!(picker.checked(), [true, true, false]);
+        assert_eq!(picker.others, ["librewolf"]);
+        // Keeping the ticks changes nothing; ticking Brave adds it.
+        assert_eq!(picker.result(&[0, 1], "librewolf"), ["firefox", "chromium", "librewolf"]);
+        assert_eq!(
+            picker.result(&[0, 1, 2], "librewolf"),
+            ["firefox", "chromium", "brave-browser", "librewolf"]
+        );
+    }
+
+    #[test]
+    fn browser_picker_keeps_a_configured_browser_that_is_not_installed() {
+        let configured = vec!["brave".to_string()];
+        let picker = BrowserPicker::new(&configured, &known(&["firefox"]));
+        assert_eq!(picker.labels(), ["Firefox (firefox)", "Brave (brave-browser, not installed)"]);
+        assert_eq!(picker.checked(), [false, true]);
+        assert!(picker.others.is_empty());
+        // Typed aliases become desktop ids, each once.
+        assert_eq!(picker.result(&[1], "brave chrome"), ["brave-browser", "google-chrome"]);
     }
 
     #[test]

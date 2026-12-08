@@ -14,7 +14,7 @@ License: AGPL-3.0-or-later.
 - `timer-overlay`: a GTK layer-shell overlay that reads daemon state from disk and renders the countdown.
 - `limit-computer-time-tui`: an SSH-friendly terminal configurator and installer for the per-user systemd service, Plasma/XDG autostart entries, optional KDE lock-screen timer integration, the browser pause gate, the parent password and the YouTube block.
 - `browser-gate`: pauses and resumes web browsers for a restricted account by rewriting user-level `.desktop` launchers (no root). Driven from the TUI and, when configured, automatically by the daemon.
-- `lct-common`: library shared by the three binaries above (config and state files, password, YouTube policies, lock/sound/speech helpers).
+- `lct-common`: library shared by the three binaries above (config and state files, password, known browsers, YouTube policies, lock/sound/speech helpers).
 
 ## Build
 
@@ -209,6 +209,7 @@ block uses system browser policies:
 - Firefox: `WebsiteFilter.Block` in `/etc/firefox/policies/policies.json`
 - Chromium: `URLBlocklist` in `/etc/chromium/policies/managed/`
 - Google Chrome: `URLBlocklist` in `/etc/opt/chrome/policies/managed/`
+- Brave: `URLBlocklist` in `/etc/brave/policies/managed/`
 
 It covers youtube.com and its subdomains (www, m, music), youtu.be and
 youtube-nocookie.com. Existing policy files are merged into, not
@@ -216,6 +217,17 @@ overwritten: in a Chromium-style directory the entries go into the file that
 already has a `URLBlocklist`, otherwise into `lct-youtube.json`. Unblocking
 removes only these entries and deletes files and keys that become empty.
 Restart open browsers to apply a change.
+
+Block and unblock write all four locations, whether the browser is
+installed or not, so a browser installed later starts out blocked. The
+status only counts browsers that are installed (a menu entry in
+`/usr/share/applications` or a program in `/usr/bin`), so a browser that is
+not there never leaves it "partly blocked":
+
+- **blocked**: every installed browser has the block;
+- **not blocked**: no location has any of it, installed or not;
+- **partly blocked**: anything else, for example a block made before Brave
+  was added, on a machine that has Brave. Run block again.
 
 Writing to `/etc` needs root, and this is the only thing in LCT that does.
 Run the commands as the normal user; they ask for root themselves (see
@@ -295,16 +307,30 @@ browser-gate status          # current state
 browser-gate off             # pause until resumed
 browser-gate off 45          # pause 45 minutes, auto-resume
 browser-gate off --keep      # pause, leave already-open browsers alone
-browser-gate off --browser firefox --browser chromium
+browser-gate off --browser firefox --browser brave-browser
 browser-gate on              # resume (password, if set)
 browser-gate toggle          # (password, if set)
 browser-gate test            # preview the notice a child sees
 ```
 
 Without `--browser`, the browser list is `[browsers].names` from
-`~/.config/lct/config.toml` (default `firefox chromium`). State and log live
-in `~/.config/browser-gate/`. Closing running browsers uses a
+`~/.config/lct/config.toml` (default `firefox chromium google-chrome
+brave-browser`; browsers that are not installed are skipped). State and log
+live in `~/.config/browser-gate/`. Closing running browsers uses a
 graceful `TERM` (`pkill -x`), so sessions are kept.
+
+Names are the browser's `.desktop` name in `/usr/share/applications`. For
+the browsers LCT knows, the override, the process that is closed and the
+program that is started each use the right name:
+
+| browser | name (`.desktop`) | also accepted | closes process | starts |
+|---------|-------------------|---------------|----------------|--------|
+| Firefox | `firefox` | | `firefox` | `/usr/bin/firefox` |
+| Chromium | `chromium` | `chromium-browser` | `chromium` | `/usr/bin/chromium` |
+| Google Chrome | `google-chrome` | `chrome`, `google-chrome-stable` | `chrome` | `/usr/bin/google-chrome-stable` |
+| Brave | `brave-browser` | `brave`, `brave-browser-stable` | `brave` | `/usr/bin/brave` |
+
+Any other name (for example `librewolf`) is used for all three.
 
 ### Browser config
 
@@ -312,7 +338,7 @@ graceful `TERM` (`pkill -x`), so sessions are kept.
 [browsers]
 enabled = true
 mode = "off"                 # off | on_expiry | disabled
-names = ["firefox", "chromium"]
+names = ["firefox", "chromium", "google-chrome", "brave-browser"]
 relock_temp_minutes = 0      # resume N minutes after expiry; 0 = stay paused
 pause_on_break = true        # pause during maximum-stint / manual breaks
 quick_minutes = 5            # last value used for "Pause browsers for N minutes"
@@ -333,6 +359,15 @@ Modes:
 Overrides written by the gate are marked with a comment header and anything the
 user had there before is backed up to `*.browser-gate-backup` and restored on
 resume.
+
+A config that already lists browsers keeps its list: an upgrade never adds
+Brave (or any other browser) to it. To add Brave, open
+`Browsers > Set browser list` in the TUI, which ticks the browsers already
+listed and offers every known browser installed here (Firefox, Chromium,
+Google Chrome, Brave); tick Brave and press Enter. Or add `"brave-browser"`
+to `names` in `config.toml`. The TUI's current settings show installed
+browsers that the list leaves out. Without a `names` key, the default list
+above applies, which includes Brave.
 
 ## Configuration
 
@@ -370,7 +405,7 @@ min_break_minutes = 60
 [browsers]
 enabled = false
 mode = "off"
-names = ["firefox", "chromium"]
+names = ["firefox", "chromium", "google-chrome", "brave-browser"]
 relock_temp_minutes = 0
 pause_on_break = true
 quick_minutes = 5

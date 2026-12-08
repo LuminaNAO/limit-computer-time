@@ -412,7 +412,7 @@ fn menu_toggles_youtube_with_one_sudo_prompt_and_shows_the_real_state() {
     pty.expect("[sudo] password for");
     let mark = pty.seen;
     pty.send(&format!("{SUDO_PASSWORD}\r"));
-    pty.expect("Block YouTube in Firefox, Chromium and Chrome?");
+    pty.expect("Block YouTube in Firefox, Chromium, Chrome and Brave?");
     assert!(!pty.since(0)[..mark].contains("Block YouTube in Firefox"), "asked before sudo");
     pty.send("y");
     pty.expect("YouTube is now blocked");
@@ -530,7 +530,12 @@ fn test_sudo_without_a_test_root_is_refused() {
 /// True when this account could write the real browser policy directories;
 /// then the test above would write to `/etc` and is skipped.
 fn real_policy_dirs_writable() -> bool {
-    ["/etc/firefox/policies", "/etc/chromium/policies/managed", "/etc/opt/chrome/policies/managed"]
+    [
+        "/etc/firefox/policies",
+        "/etc/chromium/policies/managed",
+        "/etc/opt/chrome/policies/managed",
+        "/etc/brave/policies/managed",
+    ]
         .iter()
         .any(|dir| {
             let nearest = Path::new(dir).ancestors().find(|p| p.exists()).unwrap();

@@ -242,7 +242,7 @@ of these run as that user.
 
 | action (menu / CLI) | writes or runs | needs root? | why |
 |---------------------|----------------|-------------|-----|
-| Block/unblock YouTube, `--block-youtube`, `--unblock-youtube` | `/etc/firefox/policies/policies.json`, `/etc/chromium/policies/managed/*.json`, `/etc/opt/chrome/policies/managed/*.json` | **yes, unless** already root, or an admin made those directories (and files) writable, or `LCT_POLICY_ROOT` (tests) | system browser policies are the only thing a child cannot undo from their own account. Elevated per action through terminal sudo |
+| Block/unblock YouTube, `--block-youtube`, `--unblock-youtube` | `/etc/firefox/policies/policies.json`, `/etc/chromium/policies/managed/*.json`, `/etc/opt/chrome/policies/managed/*.json`, `/etc/brave/policies/managed/*.json` (v7) | **yes, unless** already root, or an admin made those directories (and files) writable, or `LCT_POLICY_ROOT` (tests) | system browser policies are the only thing a child cannot undo from their own account. Elevated per action through terminal sudo |
 | `--youtube-status`, YouTube line in the settings | reads the same files | no | world-readable normally; an unreadable file shows "unknown" |
 | Have a break now, Cancel break, Add extra time today, Reset today's usage, `--break`, `--cancel-break`, `--add-minutes`, `--reset-today` | request file in `~/.config/lct/requests/`, read `state.json` | no | user files; the user's own daemon applies them |
 | Limits, grace and stint settings, overlay position, audio cues | `~/.config/lct/config.toml` | no | user file |
@@ -297,3 +297,79 @@ Known limits: sudo's own I/O logging (`log_input`), if an admin turned it
 on, records what goes to the elevated step's standard input, including the
 parent password for an unblock. A `timestamp_timeout=0` sudoers setting
 means sudo asks again for the step itself (on the tty, which still works).
+
+## Added on `dev` (v7): Brave
+
+Request: add Brave to the YouTube block and to every browser feature.
+
+Problem found on the way: browser-gate used one name per browser for the
+`.desktop` override, `pkill -TERM -x <name>` and `/usr/bin/<name>`. That is
+right for Firefox and Chromium only. Brave on Arch is
+`brave-browser.desktop`, `/usr/bin/brave` (a wrapper script) and runs as the
+process `brave` (`/opt/brave-bin/brave`); Google Chrome is
+`google-chrome.desktop`, `/usr/bin/google-chrome-stable` and runs as
+`chrome`. With the old code, closing Brave would have run
+`pkill -x brave-browser` and closed nothing.
+
+Fix: one known-browser table, `lct_common::browsers::KNOWN`, with per browser
+the label, `.desktop` id, accepted aliases, process names, launchers in
+`/usr/bin` and policy location. Everything reads it:
+
+- YouTube: `PolicyPaths::under` builds the Firefox file and the managed
+  directories (Chromium, Chrome, Brave `/etc/brave/policies/managed`) from
+  the table. Same merge rules, same `lct-youtube.json` file, same writable
+  probe (which now includes the Brave directory), same sudo path: the
+  elevated step is still only `--elevated-block-youtube` /
+  `--elevated-unblock-youtube` with no other arguments; the only new root
+  write is the extra directory.
+- Status rule: block and unblock write every location; status counts only
+  installed browsers (menu entry in `usr/share/applications` or a launcher
+  in `usr/bin`, under the policy root), so a browser that is not installed
+  never leaves it "partly blocked". "Not blocked" still means no entry
+  anywhere, so "already not blocked" never skips an unblock that has
+  something to remove. With no known browser installed, every location
+  counts.
+- browser-gate: names are `.desktop` ids; aliases (`brave`, `chrome`) are
+  mapped to them, so the override is `brave-browser.desktop` either way.
+  Closing signals the table's process names (`brave`, `chrome`), for every
+  listed browser as before. Self-heal launches the first existing launcher
+  from the table, still only from `/usr/bin`. Unknown names keep the old
+  one-name behaviour. The `pkill` program is a field on `Gate` (None in
+  unit tests, a logging stand-in in the close tests), so no test signals a
+  real process.
+- Default list (no `names` key): `firefox chromium google-chrome
+  brave-browser`. A config with a `names` list keeps it; Brave is never
+  added silently. The TUI's "Set browser list" ticks the listed browsers
+  and offers every installed known browser (Brave included) to tick, then
+  takes other names as text. The settings screen lists installed browsers
+  the list leaves out.
+- Text: TUI help and the YouTube question name Brave; browser-gate help
+  names the defaults and the process mapping; README documents the table,
+  the status rule and how to add Brave to an existing list.
+
+No new gate or elevation: browser-gate's password rules (`loosens`) and the
+TUI's root items are unchanged (`only_the_youtube_toggle_may_elevate`
+still passes).
+
+### Tests
+
+- `browsers`: brave-browser -> process `brave`, launcher `brave`, policy
+  dir; alias `brave` -> `brave-browser`; google-chrome -> `chrome`; firefox
+  and chromium unchanged; unknown names unchanged; canonical lists; every
+  default is a known id; installed detection by menu entry or launcher.
+- `youtube` (temp `LCT_POLICY_ROOT`): Brave dir is written, merged into an
+  existing `URLBlocklist` file with other keys and files untouched, and
+  restored exactly on unblock; status with Brave not installed (a v6-style
+  block is "blocked"), then installed ("partly blocked" until blocked
+  again); Brave found by launcher alone; only Brave installed; leftover
+  entries of a browser that is not installed are still unblocked; nothing
+  installed counts everything; unreadable Brave dir is "unknown".
+- browser-gate: pausing `brave-browser` or `brave` writes
+  `brave-browser.desktop` with every `Exec=` through the guard and resume
+  removes it; close runs `pkill -TERM -x brave` (fake pkill that logs and
+  signals nothing); `--keep` runs no pkill; unknown names close by their own
+  name; launcher lookup.
+- TUI: default list includes Brave, an explicit list does not gain it, the
+  picker offers installed Brave unticked for an old list and keeps typed
+  names; CLI block/unblock writes and removes the Brave file; CLI status
+  with and without Brave installed under the test root.

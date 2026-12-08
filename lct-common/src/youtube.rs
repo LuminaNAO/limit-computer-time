@@ -1,5 +1,9 @@
 //! Block YouTube through system browser policies.
 //!
+//! Which browsers and where their policies live comes from
+//! [`crate::browsers::KNOWN`]: Firefox's `policies.json`, and the managed
+//! policy directories of Chromium, Google Chrome and Brave.
+//!
 //! Policies live under `/etc`, which a child's non-root terminal cannot
 //! change. Writing them needs root unless an admin made the directories
 //! writable; [`writable`] tells which, and callers elevate through
@@ -14,6 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 
+use crate::browsers::{self, Policy, KNOWN};
 use crate::fsutil::write_atomic;
 
 /// Firefox WebsiteFilter match patterns.
@@ -27,7 +32,7 @@ pub const FIREFOX_PATTERNS: [&str; 7] = [
     "*://*.youtube-nocookie.com/*",
 ];
 
-/// Chromium/Chrome URLBlocklist filters. A bare host also blocks its subdomains.
+/// Chromium/Chrome/Brave URLBlocklist filters. A bare host also blocks its subdomains.
 pub const CHROMIUM_FILTERS: [&str; 6] = [
     "youtube.com",
     "www.youtube.com",
@@ -47,19 +52,32 @@ pub const POLICY_ROOT_ENV: &str = "LCT_POLICY_ROOT";
 
 #[derive(Debug, Clone)]
 pub struct PolicyPaths {
+    /// `/`, or the test root. Browsers count as installed when they are
+    /// installed under this root (see [`status`]).
+    pub root: PathBuf,
     pub firefox: PathBuf,
+    /// Chromium-style managed policy directories, in [`KNOWN`] order.
     pub chromium_dirs: Vec<PathBuf>,
 }
 
 impl PolicyPaths {
-    /// Standard locations under `root` (normally `/`).
+    /// Standard locations under `root` (normally `/`), from the known-browser
+    /// table.
     pub fn under(root: &Path) -> Self {
+        let mut firefox = None;
+        let mut chromium_dirs = Vec::new();
+        for browser in KNOWN {
+            match browser.policy {
+                Policy::Firefox(path) => {
+                    firefox.get_or_insert_with(|| root.join(path));
+                }
+                Policy::Managed(path) => chromium_dirs.push(root.join(path)),
+            }
+        }
         Self {
-            firefox: root.join("etc/firefox/policies/policies.json"),
-            chromium_dirs: vec![
-                root.join("etc/chromium/policies/managed"),
-                root.join("etc/opt/chrome/policies/managed"),
-            ],
+            root: root.to_path_buf(),
+            firefox: firefox.expect("the known-browser table has a Firefox policy"),
+            chromium_dirs,
         }
     }
 
@@ -172,42 +190,54 @@ pub fn unblock(paths: &PolicyPaths) -> Result<()> {
     Ok(())
 }
 
+/// Whether YouTube is blocked.
+///
+/// Block and unblock always write every known policy location, installed
+/// browser or not, so a browser installed later starts out blocked. Status
+/// only asks the browsers that are installed (under [`PolicyPaths::root`]),
+/// so a browser that is not there, or a location added in a newer release,
+/// never leaves it "partly blocked":
+///
+/// - blocked: every installed browser's policy has the block (when no known
+///   browser is found installed, every location is asked instead);
+/// - not blocked: no location has it, installed or not, so "already not
+///   blocked" never leaves entries behind;
+/// - partly blocked: anything in between (run block again);
+/// - unknown: a policy file or directory could not be read.
 pub fn status(paths: &PolicyPaths) -> BlockState {
-    fn unreadable<T>(result: &Result<T>) -> bool {
-        result.as_ref().err().is_some_and(is_permission_error)
-    }
-
-    let firefox = read_json(&paths.firefox);
-    if unreadable(&firefox) {
-        return BlockState::Unknown;
-    }
-    let firefox = firefox
-        .ok()
-        .flatten()
-        .and_then(|v| v.pointer("/policies/WebsiteFilter/Block").cloned())
-        .is_some_and(|list| contains_all(&list, &FIREFOX_PATTERNS));
-
-    let mut checks = vec![firefox];
-    for dir in &paths.chromium_dirs {
-        let files = files_with_key(dir, "URLBlocklist");
-        if unreadable(&files) {
-            return BlockState::Unknown;
+    let mut checks = Vec::new();
+    for browser in KNOWN {
+        match blocked_at(&paths.root.join(browser.policy.path()), browser.policy) {
+            Ok(blocked) => checks.push((browsers::is_installed(browser, &paths.root), blocked)),
+            Err(e) if is_permission_error(&e) => return BlockState::Unknown,
+            Err(_) => checks.push((browsers::is_installed(browser, &paths.root), false)),
         }
-        let blocked = files
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|f| read_json(f).ok().flatten())
-            .any(|v| v.get("URLBlocklist").is_some_and(|l| contains_all(l, &CHROMIUM_FILTERS)));
-        checks.push(blocked);
     }
-
-    if checks.iter().all(|c| *c) {
+    let any_installed = checks.iter().any(|(installed, _)| *installed);
+    let counted = checks
+        .iter()
+        .filter(|(installed, _)| *installed || !any_installed)
+        .all(|(_, blocked)| *blocked);
+    if counted {
         BlockState::Blocked
-    } else if checks.iter().any(|c| *c) {
+    } else if checks.iter().any(|(_, blocked)| *blocked) {
         BlockState::Partial
     } else {
         BlockState::Unblocked
     }
+}
+
+/// True when the policy at `path` holds every YouTube entry.
+fn blocked_at(path: &Path, kind: Policy) -> Result<bool> {
+    Ok(match kind {
+        Policy::Firefox(_) => read_json(path)?
+            .and_then(|v| v.pointer("/policies/WebsiteFilter/Block").cloned())
+            .is_some_and(|list| contains_all(&list, &FIREFOX_PATTERNS)),
+        Policy::Managed(_) => files_with_key(path, "URLBlocklist")?
+            .iter()
+            .filter_map(|f| read_json(f).ok().flatten())
+            .any(|v| v.get("URLBlocklist").is_some_and(|l| contains_all(l, &CHROMIUM_FILTERS))),
+    })
 }
 
 /// True for a permission error anywhere in the chain, so callers can say
@@ -453,6 +483,144 @@ mod tests {
         let (_dir, paths) = setup("yt-partial");
         write(&paths.firefox, json!({"policies": {"WebsiteFilter": {"Block": FIREFOX_PATTERNS}}}));
         assert_eq!(status(&paths), BlockState::Partial);
+    }
+
+    fn brave_dir(paths: &PolicyPaths) -> PathBuf {
+        paths.root.join("etc/brave/policies/managed")
+    }
+
+    /// Make `desktop_id` look installed under the test root.
+    fn install(paths: &PolicyPaths, desktop_id: &str) {
+        let apps = paths.root.join("usr/share/applications");
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(apps.join(format!("{desktop_id}.desktop")), "[Desktop Entry]\n").unwrap();
+    }
+
+    /// What a v6 block left behind: every location but Brave's.
+    fn v6_block(paths: &PolicyPaths) {
+        write(&paths.firefox, json!({"policies": {"WebsiteFilter": {"Block": FIREFOX_PATTERNS}}}));
+        for dir in paths.chromium_dirs.iter().filter(|d| **d != brave_dir(paths)) {
+            write(&dir.join(CHROMIUM_FILE), json!({"URLBlocklist": CHROMIUM_FILTERS}));
+        }
+    }
+
+    #[test]
+    fn brave_policy_dir_is_one_of_the_managed_dirs() {
+        let (_dir, paths) = setup("yt-brave-dirs");
+        assert!(paths.chromium_dirs.contains(&brave_dir(&paths)));
+        assert!(paths.chromium_dirs.contains(&paths.root.join("etc/chromium/policies/managed")));
+        assert!(paths.chromium_dirs.contains(&paths.root.join("etc/opt/chrome/policies/managed")));
+        assert!(paths.dirs().any(|d| d == brave_dir(&paths)));
+    }
+
+    #[test]
+    fn brave_gets_the_block_and_loses_it_on_unblock() {
+        let (_dir, paths) = setup("yt-brave");
+        block(&paths).unwrap();
+        let file = read(&brave_dir(&paths).join(CHROMIUM_FILE));
+        assert_eq!(file, json!({"URLBlocklist": CHROMIUM_FILTERS}));
+        unblock(&paths).unwrap();
+        assert!(!brave_dir(&paths).join(CHROMIUM_FILE).exists());
+        assert_eq!(status(&paths), BlockState::Unblocked);
+    }
+
+    #[test]
+    fn brave_policies_are_merged_not_overwritten() {
+        let (_dir, paths) = setup("yt-brave-merge");
+        let existing = brave_dir(&paths).join("brave-settings.json");
+        let mine = json!({
+            "BraveRewardsDisabled": true,
+            "URLBlocklist": ["example.com"]
+        });
+        write(&existing, mine.clone());
+        let other = brave_dir(&paths).join("other.json");
+        write(&other, json!({"TorDisabled": true}));
+
+        block(&paths).unwrap();
+        let merged = read(&existing);
+        assert_eq!(merged["BraveRewardsDisabled"], json!(true));
+        let list = merged["URLBlocklist"].as_array().unwrap();
+        assert_eq!(list[0], json!("example.com"));
+        assert_eq!(list.len(), 1 + CHROMIUM_FILTERS.len());
+        assert!(!brave_dir(&paths).join(CHROMIUM_FILE).exists());
+        assert_eq!(read(&other), json!({"TorDisabled": true}));
+
+        // Blocking twice adds nothing.
+        block(&paths).unwrap();
+        assert_eq!(read(&existing)["URLBlocklist"].as_array().unwrap().len(), 1 + CHROMIUM_FILTERS.len());
+
+        unblock(&paths).unwrap();
+        assert_eq!(read(&existing), mine);
+    }
+
+    #[test]
+    fn status_counts_brave_only_when_brave_is_installed() {
+        let (_dir, paths) = setup("yt-brave-status");
+        install(&paths, "firefox");
+        v6_block(&paths);
+        // Brave not installed: its missing entry does not matter.
+        assert_eq!(status(&paths), BlockState::Blocked);
+
+        // Brave installed later: the old block no longer covers everything.
+        install(&paths, "brave-browser");
+        assert_eq!(status(&paths), BlockState::Partial);
+        block(&paths).unwrap();
+        assert_eq!(status(&paths), BlockState::Blocked);
+        unblock(&paths).unwrap();
+        assert_eq!(status(&paths), BlockState::Unblocked);
+    }
+
+    #[test]
+    fn brave_installed_by_its_launcher_alone_counts() {
+        let (_dir, paths) = setup("yt-brave-bin");
+        install(&paths, "firefox");
+        v6_block(&paths);
+        let bin = paths.root.join("usr/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("brave"), "").unwrap();
+        assert_eq!(status(&paths), BlockState::Partial);
+    }
+
+    #[test]
+    fn only_brave_installed_and_blocked_is_blocked() {
+        let (_dir, paths) = setup("yt-brave-only");
+        install(&paths, "brave-browser");
+        write(&brave_dir(&paths).join(CHROMIUM_FILE), json!({"URLBlocklist": CHROMIUM_FILTERS}));
+        assert_eq!(status(&paths), BlockState::Blocked);
+    }
+
+    #[test]
+    fn leftover_entries_of_a_browser_not_installed_are_not_unblocked() {
+        // "Not blocked" means no entry anywhere, so an unblock is never
+        // skipped while one is left behind.
+        let (_dir, paths) = setup("yt-leftover");
+        install(&paths, "firefox");
+        write(&brave_dir(&paths).join(CHROMIUM_FILE), json!({"URLBlocklist": CHROMIUM_FILTERS}));
+        assert_eq!(status(&paths), BlockState::Partial);
+        unblock(&paths).unwrap();
+        assert_eq!(status(&paths), BlockState::Unblocked);
+        assert!(!brave_dir(&paths).join(CHROMIUM_FILE).exists());
+    }
+
+    #[test]
+    fn nothing_installed_asks_every_location() {
+        let (_dir, paths) = setup("yt-none-installed");
+        v6_block(&paths);
+        assert_eq!(status(&paths), BlockState::Partial);
+    }
+
+    #[test]
+    fn unreadable_brave_dir_reports_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::password::running_as_root() {
+            return;
+        }
+        let (_dir, paths) = setup("yt-brave-unreadable");
+        fs::create_dir_all(brave_dir(&paths)).unwrap();
+        fs::set_permissions(brave_dir(&paths), fs::Permissions::from_mode(0o000)).unwrap();
+        let state = status(&paths);
+        fs::set_permissions(brave_dir(&paths), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(state, BlockState::Unknown);
     }
 
     #[test]

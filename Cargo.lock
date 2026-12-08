@@ -54,7 +54,7 @@ checksum = "c4512299f36f043ab09a583e57bceb5a5aab7a73db1805848e8fef3c9e8c78b3"
 
 [[package]]
 name = "browser-gate"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "lct"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "browser-gate",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "lct-common"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -598,7 +598,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "limit-computer-time-tui"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "browser-gate",
@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "timer-overlay"
-version = "6.0.0"
+version = "7.0.0"
 dependencies = [
  "glib",
  "gtk",
