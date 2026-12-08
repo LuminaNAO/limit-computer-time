@@ -8,3 +8,6 @@ timer-overlay/overlay-test-top
 
 # Runtime files created when testing locally.
 *.log
+
+# Local-only audit config (denylist-ish; must never ship — see audit-release.sh).
+.publishing_protocol.local
