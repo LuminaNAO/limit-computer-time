@@ -1,10 +1,11 @@
 //! Code shared by `lct`, `limit-computer-time-tui` and `browser-gate`: the
 //! config and state file formats, their paths, the parent password, the
-//! YouTube policy block, and the desktop helpers (lock, sound, speech) that
+//! YouTube policy block, running one step through sudo, and the desktop helpers (lock, sound, speech) that
 //! more than one binary needs.
 
 pub mod config;
 pub mod desktop;
+pub mod elevate;
 pub mod fsutil;
 pub mod password;
 pub mod paths;

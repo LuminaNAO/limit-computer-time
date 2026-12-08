@@ -182,3 +182,118 @@ Before: `cargo clippy -p lct -p limit-computer-time-tui -p browser-gate` gave un
 
 Known limit (same as before): the child owns the password file, so a child
 who can edit files can still get round this.
+
+## Added on `dev` (v6): terminal sudo for the one root-needing action
+
+Bug (reported): as a normal user, Browsers > Block/unblock YouTube asked
+"Block YouTube ...?", then failed with "browser policies live in /etc and
+need root: run with sudo", the error scrolled away under the redrawn menu,
+and the menu still said "not blocked". The question came before anything
+knew whether the write could work.
+
+Fix, in `lct-common::elevate` and the TUI's `change_youtube`:
+
+- Decide per action. Probe first: already root, or every policy directory
+  (or its nearest existing parent) writable, means no sudo. Otherwise, with
+  a terminal, sudo is made ready *before* the question: `sudo -n true`
+  (cached ticket, no prompt), else `sudo -v` on the terminal (one prompt).
+  With no terminal it stops and says what to run. The menu label shows
+  `(needs sudo)` from the same live probe.
+- Only the privileged step runs as root:
+  `sudo -p <prompt> -- <absolute path from /proc/self/exe> --elevated-block-youtube`
+  (or `--elevated-unblock-youtube`). No shell, no user-controlled argv. The
+  TUI itself never runs as root and warns when the whole menu is started
+  under sudo.
+- sudo owns its prompt on the tty; LCT never reads, stores or logs the sudo
+  password. No GUI path: `-A` is never passed, and `SUDO_ASKPASS`,
+  `DISPLAY` and `WAYLAND_DISPLAY` are removed from sudo's environment
+  (sudo only falls back to askpass with no tty, which is never the case
+  here, but this closes it anyway).
+- The parent password for an unblock is checked in the TUI, then written
+  to the elevated step's standard input (never argv or environment;
+  `LCT_PASSWORD`/`LCT_NEW_PASSWORD` are removed from sudo's environment).
+  The elevated step resolves the invoking user's password file through
+  `SUDO_USER` and checks it again itself; a wrong, empty or missing
+  password exits 3 and changes nothing. It ignores `LCT_PASSWORD`, takes no
+  other arguments and refuses `--password`.
+- "Sometimes root": a writable directory with a root-only file in it
+  (for example a 0600 `policies.json` owned by root) fails with a permission
+  error in-process; the TUI then takes the sudo route for the same
+  (idempotent) change. A command that would change nothing ("already
+  blocked") asks for no sudo at all.
+- Afterwards the policy files are read back and the real state is shown
+  ("YouTube is now blocked"). A policy file this account cannot read now
+  shows as "unknown" instead of silently "not blocked"; the menu then asks
+  which change to make.
+- Failures (no terminal, three wrong sudo passwords, not in sudoers, sudo
+  missing) say what happened, that nothing changed, and what to run
+  instead; in the menu the message stays until Enter, then the menu comes
+  back with the state re-read.
+- CLI parity: `--block-youtube` / `--unblock-youtube` from a terminal take
+  the same route; with no terminal they print the hint and exit 1.
+- Tests only: `LCT_SUDO` names a sudo stand-in. It is honoured only with
+  `LCT_POLICY_ROOT`, and with `LCT_POLICY_ROOT` the real sudo is refused
+  (it would reset the environment and write to `/etc`).
+
+### Root needs of every action
+
+Checked by reading each handler. "home" is the invoking user's home; all
+of these run as that user.
+
+| action (menu / CLI) | writes or runs | needs root? | why |
+|---------------------|----------------|-------------|-----|
+| Block/unblock YouTube, `--block-youtube`, `--unblock-youtube` | `/etc/firefox/policies/policies.json`, `/etc/chromium/policies/managed/*.json`, `/etc/opt/chrome/policies/managed/*.json` | **yes, unless** already root, or an admin made those directories (and files) writable, or `LCT_POLICY_ROOT` (tests) | system browser policies are the only thing a child cannot undo from their own account. Elevated per action through terminal sudo |
+| `--youtube-status`, YouTube line in the settings | reads the same files | no | world-readable normally; an unreadable file shows "unknown" |
+| Have a break now, Cancel break, Add extra time today, Reset today's usage, `--break`, `--cancel-break`, `--add-minutes`, `--reset-today` | request file in `~/.config/lct/requests/`, read `state.json` | no | user files; the user's own daemon applies them |
+| Limits, grace and stint settings, overlay position, audio cues | `~/.config/lct/config.toml` | no | user file |
+| Enable/disable overlay | config, `~/.config/autostart/lct-overlay.desktop`, kills own `timer-overlay` | no | user autostart, own process |
+| Pause browsers now / for N minutes, Enable browsers now | `~/.local/share/applications/*.desktop` overrides, `~/.config/browser-gate/` (via browser-gate); reads `/usr/share/applications` | no | user-level launcher overrides by design (no root, survive upgrades) |
+| Enable/disable browser lock, Set browser lock behaviour, Set browser list | config, `~/.config/systemd/user/browser-gate-lock.service`, `systemctl --user` | no | user unit, user manager |
+| Install/update lock screen timer, Remove lock screen timer | copies `/usr/share/plasma/shells/org.kde.plasma.desktop` (read) to `~/.local/share/plasma/shells/`, `~/.config/environment.d/lct.conf`, `kbuildsycoca6` | no | user-local Plasma shell override |
+| Test time alert / alarm / lock | speech, sound player, `qdbus`/`loginctl lock-session` in the user session | no | user session; under root they would miss the session |
+| Enable/disable autostart, Start/Stop service now | `~/.config/systemd/user/lct.service`, `systemctl --user`, `pgrep -u $USER`/`kill` own `lct` | no | user unit and own processes; root would act on root's user manager |
+| Set/change password, Remove password, `--set-password`, `--unset-password` | `~/.config/lct/password` | no | user file. If an earlier run under sudo left it root-owned, the error says `sudo chown -R "$USER": ~/.config/lct`; LCT does not elevate for the user's own files (that would leave more root-owned files) |
+| `--status`, `--help`, `--version`, dependency check | reads state/config, `ldconfig -p` | no | read only |
+| `browser-gate` (all commands) | user launcher overrides and state | no | user files |
+| `lct` daemon | user state, user session lock | no | user service |
+
+So exactly one action elevates; a unit test (`only_the_youtube_toggle_may_elevate`)
+pins that the menu has no other root item.
+
+### Tests
+
+- `lct-common::elevate`: route table (root / writable / not writable /
+  no tty), sudo never set up on the direct or no-terminal routes, cached
+  ticket means no prompt, one prompt then reuse, refusal and setup failure
+  reported, test stand-in only with a test root and never the real sudo
+  with one, secret read as one bounded line.
+- `youtube`: the writable probe walks to the nearest existing directory;
+  one read-only policy directory is enough to need root; unreadable file is
+  "unknown".
+- TUI unit tests with a fake `Sudo`: writable root never touches sudo; on
+  a read-only root sudo is prompted *before* the question and only the
+  step runs (with the password for unblock, none for block); refusal stops
+  before the question with the exact command to run; no terminal never
+  starts sudo; declining changes nothing; writable directory with a
+  root-only file falls back to sudo; `(needs sudo)` follows the probe;
+  internal flags take nothing else and are not in `--help`.
+- `tests/sudo_cli.rs` (temp HOME, empty PATH, read-only temp policy root,
+  `tests/fake-sudo.sh` via `LCT_SUDO`, TUI on a pseudo-terminal that is its
+  controlling tty): CLI block with one wrong then right sudo password; the
+  child's argv is exactly `<abs exe> --elevated-block-youtube`, no `-A`,
+  no shell; already blocked asks no sudo; CLI unblock asks the parent
+  password, reuses the ticket, and neither password appears in the argv or
+  environment of sudo or of the elevated child (`/proc/<pid>/cmdline` and
+  `environ`, captured while the child waits on stdin), nor `SUDO_ASKPASS`,
+  `DISPLAY`, `WAYLAND_DISPLAY`; no terminal prints the hint and never
+  starts sudo; writable root never starts sudo; three wrong passwords and
+  not-in-sudoers change nothing and say what to run; the menu blocks and
+  unblocks with one sudo prompt and shows the real state at each step; a
+  refusal in the menu stays until Enter and returns to the menu; the
+  elevated step refuses a missing, empty or wrong password and ignores
+  `LCT_PASSWORD`; the stand-in without a test root is refused.
+
+Known limits: sudo's own I/O logging (`log_input`), if an admin turned it
+on, records what goes to the elevated step's standard input, including the
+parent password for an unblock. A `timestamp_timeout=0` sudoers setting
+means sudo asks again for the step itself (on the tty, which still works).

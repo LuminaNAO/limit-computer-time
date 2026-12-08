@@ -1,6 +1,6 @@
 [package]
 name = "limit-computer-time-tui"
-version = "5.0.0"
+version = "6.0.0"
 edition = "2021"
 description = "Terminal configurator and installer for Limit Computer Time"
 license = "AGPL-3.0-or-later"
@@ -12,3 +12,7 @@ anyhow = "1"
 browser-gate = { path = "../browser-gate" }
 lct-common = { path = "../lct-common" }
 serde_json = "1"
+
+[dev-dependencies]
+# The sudo tests drive the TUI on a pseudo-terminal (openpty).
+libc = "0.2"

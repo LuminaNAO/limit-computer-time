@@ -173,8 +173,10 @@ fn youtube_block_and_gated_unblock_on_a_temp_policy_root() {
         .exists());
 }
 
+/// Without a terminal there is nowhere for sudo to ask: the command stops
+/// with what to run instead (tests/sudo_cli.rs covers the terminal case).
 #[test]
-fn youtube_block_without_permission_says_run_with_sudo() {
+fn youtube_block_without_permission_or_terminal_says_what_to_run() {
     let home = Home::new("youtube-perm");
     let root = home.0.join("readonly-root");
     fs::create_dir_all(&root).unwrap();
@@ -182,5 +184,28 @@ fn youtube_block_without_permission_says_run_with_sudo() {
     let out = home.run(&["--block-youtube"], &[("LCT_POLICY_ROOT", root.to_str().unwrap())]);
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("run with sudo"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("sudo limit-computer-time-tui --block-youtube"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// A config directory left root-owned (simulated: read-only) is never fixed
+/// with sudo; the error says how to give it back.
+#[test]
+fn unwritable_config_dir_gets_a_chown_hint_not_sudo() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let home = Home::new("chown-hint");
+    let dir = home.0.join(".config/lct");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = home.run(&["--set-password", "--new-password", "pw"], &[("LCT_SUDO", "/nonexistent")]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("sudo chown -R"), "{}", stderr(&out));
+    assert!(!home.password_file().exists());
 }

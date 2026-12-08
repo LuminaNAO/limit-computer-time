@@ -10,6 +10,7 @@ use dialoguer::{Confirm, FuzzySelect, Input, Select};
 
 use lct_common::config::{parse_hhmm, BrowserConfig, Config, MAX_DAILY_MINUTES};
 use lct_common::desktop::{find_binary, lock_screen, play_alarm, speak, which};
+use lct_common::elevate::{self, Plan, Refused, Sudo, SystemSudo};
 use lct_common::password::{self, Authorized, TerminalPrompt};
 use lct_common::paths::Paths;
 use lct_common::request::{self, RequestKind, RequestOutcome};
@@ -28,8 +29,8 @@ limit-computer-time-tui: configure Limit Computer Time
   limit-computer-time-tui                     open the menu
   limit-computer-time-tui --set-password      set or change the parent password
   limit-computer-time-tui --unset-password    remove the parent password
-  limit-computer-time-tui --block-youtube     block YouTube in Firefox/Chromium/Chrome (needs sudo)
-  limit-computer-time-tui --unblock-youtube   remove that block (needs sudo and the password)
+  limit-computer-time-tui --block-youtube     block YouTube in Firefox/Chromium/Chrome (root: asks for sudo)
+  limit-computer-time-tui --unblock-youtube   remove that block (the password, then root: asks for sudo)
   limit-computer-time-tui --youtube-status    show whether YouTube is blocked
   limit-computer-time-tui --status            time left today, break, browsers
   limit-computer-time-tui --break MINUTES     have a break now
@@ -46,12 +47,22 @@ Options:
                       --reset-today)
 
 Without --password a terminal prompt asks for it, with input hidden.
+Changes that need root (only the YouTube block, which writes browser policies
+under /etc) ask for the sudo password on the terminal and run just that step
+through sudo; with no terminal they stop and say what to run instead.
 --break, --cancel-break, --add-minutes and --reset-today are applied by the
 running lct daemon. Exit code 0: done; 2: the daemon declined (for example no break is
 running); 1: error, wrong password, or the daemon is not running.";
 
 /// Exit code when the daemon answered but declined the request.
 const EXIT_DECLINED: i32 = 2;
+/// Name used in "run this instead" hints.
+const PROGRAM: &str = "limit-computer-time-tui";
+/// Internal flags: the privileged step of a YouTube change, run through sudo
+/// by this program. Not in --help. The parent password, when one is set,
+/// comes on standard input, never on the command line.
+const ELEVATED_BLOCK: &str = "--elevated-block-youtube";
+const ELEVATED_UNBLOCK: &str = "--elevated-unblock-youtube";
 
 static PATHS: OnceLock<Paths> = OnceLock::new();
 
@@ -67,6 +78,8 @@ enum Cmd {
     BlockYoutube,
     UnblockYoutube,
     YoutubeStatus,
+    /// The privileged step of a YouTube change (internal, see ELEVATED_*).
+    Elevated(YoutubeChange),
     Status,
     /// A request applied by the daemon (cancel break, add minutes, reset).
     Daemon(RequestKind),
@@ -117,6 +130,8 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
             "--block-youtube" => set_command(&mut cli, Cmd::BlockYoutube)?,
             "--unblock-youtube" => set_command(&mut cli, Cmd::UnblockYoutube)?,
             "--youtube-status" => set_command(&mut cli, Cmd::YoutubeStatus)?,
+            ELEVATED_BLOCK => set_command(&mut cli, Cmd::Elevated(YoutubeChange::Block))?,
+            ELEVATED_UNBLOCK => set_command(&mut cli, Cmd::Elevated(YoutubeChange::Unblock))?,
             "--status" => set_command(&mut cli, Cmd::Status)?,
             "--cancel-break" => set_command(&mut cli, Cmd::Daemon(RequestKind::CancelBreak))?,
             "--reset-today" => set_command(&mut cli, Cmd::Daemon(RequestKind::ResetToday))?,
@@ -140,6 +155,9 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
     if cli.json && !matches!(cli.command, Cmd::Status | Cmd::Daemon(_)) {
         bail!("--json only goes with --status and the daemon commands (see --help)");
     }
+    if matches!(cli.command, Cmd::Elevated(_)) && (cli.password.is_some() || args.len() != 1) {
+        bail!("internal flag: takes no other arguments; the password comes on standard input");
+    }
     Ok(cli)
 }
 
@@ -158,6 +176,9 @@ fn main() {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("Error: {e:#}");
+            if let Some(hint) = home_permission_hint(&e) {
+                eprintln!("{hint}");
+            }
             std::process::exit(1);
         }
     }
@@ -175,6 +196,8 @@ fn run(args: &[String]) -> Result<i32> {
             println!("limit-computer-time-tui v{}", env!("CARGO_PKG_VERSION"));
             return Ok(0);
         }
+        // Needs neither HOME nor the config: under sudo HOME is root's.
+        Cmd::Elevated(change) => return Ok(run_elevated(change)),
         _ => {}
     }
 
@@ -203,10 +226,10 @@ fn run(args: &[String]) -> Result<i32> {
                 println!("No password is set.");
             }
         }
-        Cmd::BlockYoutube => block_youtube()?,
+        Cmd::BlockYoutube => youtube_command(YoutubeChange::Block, None)?,
         Cmd::UnblockYoutube => {
-            password::authorize(password_file, supplied, &mut prompt)?;
-            unblock_youtube()?;
+            let auth = password::authorize(password_file, supplied, &mut prompt)?;
+            youtube_command(YoutubeChange::Unblock, Some(&auth))?;
         }
         Cmd::YoutubeStatus => {
             println!("YouTube: {}", youtube::status(&PolicyPaths::system()).as_str());
@@ -235,7 +258,7 @@ fn run(args: &[String]) -> Result<i32> {
             let auth = password::authorize(password_file, supplied, &mut prompt)?;
             menu(auth)?;
         }
-        Cmd::Help | Cmd::Version => unreachable!("handled above"),
+        Cmd::Help | Cmd::Version | Cmd::Elevated(_) => unreachable!("handled above"),
     }
     Ok(0)
 }
@@ -325,29 +348,203 @@ fn chown_to_invoking_user(path: &Path) {
     }
 }
 
-fn block_youtube() -> Result<()> {
-    youtube::block(&PolicyPaths::system()).map_err(sudo_hint)?;
-    println!("YouTube blocked in Firefox, Chromium and Chrome. Restart open browsers to apply.");
-    Ok(())
+/// A change to the YouTube block. It writes browser policies under `/etc`,
+/// so it needs root unless running as root already or the policy
+/// directories are writable (an admin chowned them, or `LCT_POLICY_ROOT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YoutubeChange {
+    Block,
+    Unblock,
 }
 
-fn unblock_youtube() -> Result<()> {
-    youtube::unblock(&PolicyPaths::system()).map_err(sudo_hint)?;
-    println!("YouTube unblocked. Restart open browsers to apply.");
-    Ok(())
-}
-
-/// Turn a permission error on the policy files into a plain instruction. The
-/// tool never runs sudo itself.
-fn sudo_hint(err: anyhow::Error) -> anyhow::Error {
-    if youtube::is_permission_error(&err) {
-        anyhow::anyhow!(
-            "browser policies live in /etc and need root: run with sudo, e.g. \
-             sudo limit-computer-time-tui --block-youtube ({err:#})"
-        )
-    } else {
-        err
+impl YoutubeChange {
+    fn apply(self, policy: &PolicyPaths) -> Result<()> {
+        match self {
+            YoutubeChange::Block => youtube::block(policy),
+            YoutubeChange::Unblock => youtube::unblock(policy),
+        }
     }
+
+    fn elevated_flag(self) -> &'static str {
+        match self {
+            YoutubeChange::Block => ELEVATED_BLOCK,
+            YoutubeChange::Unblock => ELEVATED_UNBLOCK,
+        }
+    }
+
+    fn cli_flag(self) -> &'static str {
+        match self {
+            YoutubeChange::Block => "--block-youtube",
+            YoutubeChange::Unblock => "--unblock-youtube",
+        }
+    }
+
+    fn question(self) -> &'static str {
+        match self {
+            YoutubeChange::Block => "Block YouTube in Firefox, Chromium and Chrome?",
+            YoutubeChange::Unblock => "Unblock YouTube?",
+        }
+    }
+
+    fn purpose(self) -> &'static str {
+        match self {
+            YoutubeChange::Block => "block YouTube",
+            YoutubeChange::Unblock => "unblock YouTube",
+        }
+    }
+
+    /// The state this change aims for.
+    fn target(self) -> youtube::BlockState {
+        match self {
+            YoutubeChange::Block => youtube::BlockState::Blocked,
+            YoutubeChange::Unblock => youtube::BlockState::Unblocked,
+        }
+    }
+}
+
+/// True when a YouTube change from this process would go through sudo.
+fn youtube_needs_sudo() -> bool {
+    !password::running_as_root() && !youtube::writable(&PolicyPaths::system())
+}
+
+/// `--block-youtube` / `--unblock-youtube`: no question to confirm.
+fn youtube_command(change: YoutubeChange, auth: Option<&Authorized>) -> Result<()> {
+    let policy = PolicyPaths::system();
+    if youtube::status(&policy) == change.target() {
+        // Nothing to write, so no sudo.
+        println!("YouTube is already {}.", change.target().as_str());
+        return Ok(());
+    }
+    let result = change_youtube(
+        change,
+        &policy,
+        auth,
+        elevate::has_terminal(),
+        &mut |_| Ok(true),
+        make_sudo,
+    );
+    report_youtube(&policy, &result);
+    result.map(|_| ())
+}
+
+/// Make a YouTube change: decide whether it needs sudo, get sudo ready
+/// (cached ticket, else one prompt on the terminal) *before* the question,
+/// ask `confirm`, then run only the privileged step elevated. Returns
+/// whether the change was made. `auth` is the checked parent password, which
+/// the elevated step needs for an unblock; `terminal` is whether sudo can
+/// prompt.
+fn change_youtube<S: Sudo>(
+    change: YoutubeChange,
+    policy: &PolicyPaths,
+    auth: Option<&Authorized>,
+    terminal: bool,
+    confirm: &mut dyn FnMut(&str) -> Result<bool>,
+    make_sudo: impl Fn(YoutubeChange) -> Result<S, String>,
+) -> Result<bool> {
+    let root = password::running_as_root();
+    let needs_root = !root && !youtube::writable(policy);
+    if needs_root && terminal {
+        println!("This writes browser policies under /etc and needs root; sudo asks on the terminal.");
+    }
+    let plan = elevate::plan(root, !needs_root, terminal, || make_sudo(change))
+        .map_err(|refused| refusal(change, &refused))?;
+
+    if !confirm(change.question())? {
+        println!("Nothing changed.");
+        return Ok(false);
+    }
+
+    let mut sudo = match plan {
+        Plan::Elevated(sudo) => sudo,
+        Plan::Direct => match change.apply(policy) {
+            Ok(()) => return Ok(true),
+            // The directories were writable but a file in them is not (for
+            // example a root-owned 0600 policies.json): root is needed after
+            // all. The change is idempotent, so it is simply done again.
+            Err(e) if !root && youtube::is_permission_error(&e) => {
+                println!("A policy file needs root after all ({e:#}).");
+                match elevate::plan(false, false, terminal, || make_sudo(change))
+                    .map_err(|refused| refusal(change, &refused))?
+                {
+                    Plan::Elevated(sudo) => sudo,
+                    Plan::Direct => unreachable!("not writable and not root"),
+                }
+            }
+            Err(e) => return Err(e),
+        },
+    };
+    // The ticket may have run out while the question was open.
+    elevate::ensure(&mut sudo).map_err(|refused| refusal(change, &refused))?;
+    let secret = match change {
+        YoutubeChange::Unblock => auth.and_then(Authorized::password),
+        YoutubeChange::Block => None,
+    };
+    match sudo.run(change.elevated_flag(), secret) {
+        Ok(0) => Ok(true),
+        Ok(elevate::EXIT_DENIED) => bail!(
+            "the privileged step refused the parent password (changed since it was checked?); \
+             nothing changed"
+        ),
+        Ok(code) => bail!("the privileged step failed (exit code {code}); see the message above"),
+        Err(e) => bail!("could not start sudo: {e}"),
+    }
+}
+
+fn make_sudo(change: YoutubeChange) -> Result<SystemSudo, String> {
+    SystemSudo::new(change.purpose(), youtube::test_root().is_some())
+}
+
+/// A refused elevation as an error that says exactly what to do instead.
+fn refusal(change: YoutubeChange, refused: &Refused) -> anyhow::Error {
+    let instead = format!("sudo {PROGRAM} {}", change.cli_flag());
+    let advice = match refused {
+        Refused::NoTerminal => format!(
+            "Run it from a terminal (over SSH: ssh -t), or as root: {instead}"
+        ),
+        Refused::NotGranted => format!(
+            "Try again, or from an account that may use sudo run: {instead}"
+        ),
+        Refused::Unavailable(_) => format!("As root you can run: {instead}"),
+    };
+    anyhow::anyhow!("cannot {} without root: {refused}. Nothing changed. {advice}", change.purpose())
+}
+
+/// Re-read the policy files and say how things really are now.
+fn report_youtube(policy: &PolicyPaths, result: &Result<bool>) {
+    let now = youtube::status(policy);
+    match result {
+        Ok(true) => println!(
+            "YouTube is now {}. Restart open browsers to apply.",
+            now.as_str()
+        ),
+        _ => println!("YouTube is {}.", now.as_str()),
+    }
+}
+
+/// The privileged step, run through sudo by [`change_youtube`] (or by hand
+/// as root). An unblock checks the parent password itself, read from
+/// standard input, so the elevation path is no way around it. Prints only
+/// errors; the caller re-reads and reports the state.
+fn run_elevated(change: YoutubeChange) -> i32 {
+    let result = (|| -> Result<i32> {
+        if change == YoutubeChange::Unblock {
+            // The invoking user's file (via SUDO_USER), as for --unblock-youtube.
+            let file = password::path()?;
+            if password::is_set(&file) {
+                let given = elevate::read_secret();
+                if !password::matches(&file, Some(&given)) {
+                    eprintln!("Error: wrong password");
+                    return Ok(elevate::EXIT_DENIED);
+                }
+            }
+        }
+        change.apply(&PolicyPaths::system())?;
+        Ok(0)
+    })();
+    result.unwrap_or_else(|e| {
+        eprintln!("Error: {e:#}");
+        elevate::EXIT_FAILED
+    })
 }
 
 /// What a menu action works on: the config as it is on disk now, and the
@@ -363,16 +560,21 @@ type Action = fn(&mut Session) -> Result<()>;
 /// entry and the top level an "Exit" entry when shown.
 enum Item {
     Action(&'static str, Action),
+    /// An action that may need root. The probe says whether it would go
+    /// through sudo right now; the label then says "(needs sudo)".
+    Root(&'static str, Action, fn() -> bool),
     Group(&'static str, &'static [Item]),
 }
 
 impl Item {
     fn label(&self) -> &'static str {
         match self {
-            Item::Action(label, _) | Item::Group(label, _) => label,
+            Item::Action(label, _) | Item::Root(label, ..) | Item::Group(label, _) => label,
         }
     }
 }
+
+const NEEDS_SUDO: &str = " (needs sudo)";
 
 const BACK: &str = "Back";
 const EXIT: &str = "Exit";
@@ -410,7 +612,7 @@ const MENU: &[Item] = &[
             Item::Action("Enable/disable browser lock", |s| toggle_browser_lock(&mut s.cfg)),
             Item::Action("Set browser lock behaviour", |s| set_browser_behaviour(&mut s.cfg)),
             Item::Action("Set browser list", |s| set_browser_list(&mut s.cfg)),
-            Item::Action("Block/unblock YouTube", |_| toggle_youtube()),
+            Item::Root("Block/unblock YouTube", toggle_youtube, youtube_needs_sudo),
         ],
     ),
     Item::Group(
@@ -455,6 +657,8 @@ fn shown_labels(items: &[Item], top: bool) -> Vec<String> {
         .iter()
         .map(|item| match item {
             Item::Action(..) => item.label().to_string(),
+            Item::Root(label, _, needs_sudo) if needs_sudo() => format!("{label}{NEEDS_SUDO}"),
+            Item::Root(label, ..) => label.to_string(),
             Item::Group(..) => format!("{} >", item.label()),
         })
         .chain([if top { EXIT } else { BACK }.to_string()])
@@ -467,6 +671,9 @@ fn menu(auth: Authorized) -> Result<()> {
         env!("CARGO_PKG_VERSION")
     );
     println!("==================================\n");
+    if let Some(warning) = whole_menu_as_root_warning() {
+        println!("{warning}\n");
+    }
 
     check_dependencies();
 
@@ -479,11 +686,29 @@ fn menu(auth: Authorized) -> Result<()> {
     Ok(())
 }
 
+/// The menu is meant to run as the child's own account and asks for sudo
+/// only for the one step that needs it. Run as a whole under sudo, every
+/// user-level action would change root's account instead.
+fn whole_menu_as_root_warning() -> Option<String> {
+    if !password::running_as_root() {
+        return None;
+    }
+    let user = std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty() && u != "root")?;
+    Some(format!(
+        "Warning: the menu is running as root (through sudo). Only Block/unblock YouTube \
+         needs root, and the menu asks for sudo for it by itself. Service, overlay, browser \
+         and lock screen settings made now go to root's account, not {user}'s. Quit and \
+         run limit-computer-time-tui as {user} (over SSH: ssh -t {user}@<host> \
+         limit-computer-time-tui)."
+    ))
+}
+
 /// Show one menu level until Back/Exit or Esc. `group` is None at the top.
 fn run_level(items: &[Item], group: Option<&str>, session: &mut Session) -> Result<()> {
-    let labels = shown_labels(items, group.is_none());
     let mut position = 0usize;
     loop {
+        // Rebuilt each time: "(needs sudo)" follows the live probe.
+        let labels = shown_labels(items, group.is_none());
         session.cfg = load_config();
         let prompt = match group {
             None => {
@@ -512,14 +737,46 @@ fn run_level(items: &[Item], group: Option<&str>, session: &mut Session) -> Resu
         match items.get(selection) {
             None => return Ok(()),
             Some(Item::Group(name, children)) => run_level(children, Some(name), session)?,
-            Some(Item::Action(_, action)) => {
-                // One failed action reports and returns to the menu.
+            Some(Item::Action(_, action) | Item::Root(_, action, _)) => {
+                // One failed action reports and returns to the menu, after
+                // Enter, so the message does not scroll away under the menu.
                 if let Err(e) = action(session) {
                     println!("Error: {e:#}");
+                    if let Some(hint) = home_permission_hint(&e) {
+                        println!("{hint}");
+                    }
+                    wait_for_enter();
                 }
                 println!();
             }
         }
+    }
+}
+
+/// A permission error on a file in the user's own home is never fixed with
+/// sudo (that would leave more root-owned files behind); it is usually left
+/// by an earlier run under sudo. Say how to give the files back.
+fn home_permission_hint(err: &anyhow::Error) -> Option<String> {
+    if password::running_as_root() || !youtube::is_permission_error(err) {
+        return None;
+    }
+    let paths = PATHS.get()?;
+    let text = format!("{err:#}");
+    text.contains(&*paths.home.to_string_lossy()).then(|| {
+        format!(
+            "A file in {} is not writable by this account (often left behind by an earlier \
+             run under sudo). LCT does not use sudo for your own files; give them back with: \
+             sudo chown -R \"$USER\": {}",
+            paths.home.display(),
+            paths.config_dir.display()
+        )
+    })
+}
+
+fn wait_for_enter() {
+    if elevate::has_terminal() {
+        eprint!("Press Enter to return to the menu.");
+        let _ = std::io::stdin().read_line(&mut String::new());
     }
 }
 
@@ -574,26 +831,50 @@ fn save_config(cfg: &Config) -> Result<()> {
     cfg.save(&paths().config)
 }
 
-fn toggle_youtube() -> Result<()> {
+/// Menu: block or unblock, whichever is not the case now. sudo is made ready
+/// before the question, and the real state is read back afterwards.
+fn toggle_youtube(session: &mut Session) -> Result<()> {
     let policy = PolicyPaths::system();
     let state = youtube::status(&policy);
     println!("\nYouTube is currently {}.", state.as_str());
-    if state == youtube::BlockState::Blocked {
-        if Confirm::new()
-            .with_prompt("Unblock YouTube?")
-            .default(false)
-            .interact()?
-        {
-            unblock_youtube()?;
+    let change = match state {
+        youtube::BlockState::Blocked => YoutubeChange::Unblock,
+        youtube::BlockState::Unblocked | youtube::BlockState::Partial => YoutubeChange::Block,
+        youtube::BlockState::Unknown => {
+            match Select::new()
+                .with_prompt("Which change?")
+                .items(["Block YouTube", "Unblock YouTube", "Nothing"])
+                .default(2)
+                .interact()?
+            {
+                0 => YoutubeChange::Block,
+                1 => YoutubeChange::Unblock,
+                _ => return Ok(()),
+            }
         }
-    } else if Confirm::new()
-        .with_prompt("Block YouTube in Firefox, Chromium and Chrome?")
-        .default(true)
-        .interact()?
+    };
+    let result = change_youtube(
+        change,
+        &policy,
+        Some(&session.auth),
+        elevate::has_terminal(),
+        &mut |question| {
+            Ok(Confirm::new()
+                .with_prompt(question)
+                .default(change == YoutubeChange::Block)
+                .interact()?)
+        },
+        make_sudo,
+    );
+    report_youtube(&policy, &result);
+    let now = youtube::status(&policy);
+    if result.as_ref().is_ok_and(|changed| *changed)
+        && now != change.target()
+        && now != youtube::BlockState::Unknown
     {
-        block_youtube()?;
+        bail!("the change ran but the policy files do not show it; check the messages above");
     }
-    Ok(())
+    result.map(|_| ())
 }
 
 /// Same checks as `--set-password`: the current password first, then the new
@@ -2197,7 +2478,7 @@ some_future_key = 42
     fn all_actions(items: &[Item], out: &mut Vec<&'static str>) {
         for item in items {
             match item {
-                Item::Action(label, _) => out.push(label),
+                Item::Action(label, _) | Item::Root(label, ..) => out.push(label),
                 Item::Group(_, children) => all_actions(children, out),
             }
         }
@@ -2281,7 +2562,7 @@ some_future_key = 42
                 assert_eq!(shown.last().map(String::as_str), Some(BACK), "{name}");
                 assert_eq!(shown.iter().filter(|l| *l == BACK || *l == EXIT).count(), 1);
                 assert!(
-                    children.iter().all(|c| matches!(c, Item::Action(..))),
+                    children.iter().all(|c| !matches!(c, Item::Group(..))),
                     "{name} has a nested group"
                 );
             }
@@ -2450,4 +2731,231 @@ some_future_key = 42
         assert!(status_line(None, true, "x").contains("daemon not running"));
     }
 
+
+    /// A sudo stand-in for the YouTube flow: records the order of events.
+    struct FakeSudo {
+        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        ticket: bool,
+        grant: bool,
+    }
+
+    impl Sudo for FakeSudo {
+        fn cached(&mut self) -> bool {
+            self.ticket
+        }
+        fn validate(&mut self) -> bool {
+            self.log.borrow_mut().push("sudo prompt".into());
+            self.ticket = self.grant;
+            self.grant
+        }
+        fn run(&mut self, flag: &'static str, secret: Option<&str>) -> std::io::Result<i32> {
+            self.log.borrow_mut().push(format!("run {flag} {secret:?}"));
+            Ok(0)
+        }
+    }
+
+    type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    fn fake(log: &Log, ticket: bool, grant: bool) -> impl Fn(YoutubeChange) -> Result<FakeSudo, String> + '_ {
+        move |_| {
+            log.borrow_mut().push("sudo set up".into());
+            Ok(FakeSudo { log: log.clone(), ticket, grant })
+        }
+    }
+
+    fn token(pw: Option<&str>) -> Authorized {
+        struct NoPrompt;
+        impl password::Prompt for NoPrompt {
+            fn ask(&mut self, _: &str) -> Result<String> {
+                bail!("no terminal")
+            }
+        }
+        let dir = lct_common::testutil::TempDir::new("tui-token");
+        let file = dir.path().join("password");
+        if let Some(pw) = pw {
+            password::write(&file, pw).unwrap();
+        }
+        password::authorize(&file, pw, &mut NoPrompt).unwrap()
+    }
+
+    /// A policy root this test can make read-only.
+    fn read_only_root(label: &str) -> (lct_common::testutil::TempDir, PolicyPaths) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = lct_common::testutil::TempDir::new(label);
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        (dir, PolicyPaths::under(&root))
+    }
+
+    fn unlock(paths: &PolicyPaths) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = paths.firefox.ancestors().nth(4).unwrap();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn writable_policy_root_changes_directly_without_sudo() {
+        let dir = lct_common::testutil::TempDir::new("tui-yt-direct");
+        let policy = PolicyPaths::under(dir.path());
+        let log = Log::default();
+        for terminal in [true, false] {
+            let changed = change_youtube(YoutubeChange::Block, &policy, None, terminal, &mut |_| Ok(true), fake(&log, false, false)).unwrap();
+            assert!(changed);
+            assert_eq!(youtube::status(&policy), youtube::BlockState::Blocked);
+            let auth = token(Some("pw"));
+            change_youtube(YoutubeChange::Unblock, &policy, Some(&auth), terminal, &mut |_| Ok(true), fake(&log, false, false)).unwrap();
+            assert_eq!(youtube::status(&policy), youtube::BlockState::Unblocked);
+        }
+        assert!(log.borrow().is_empty(), "sudo was touched: {:?}", log.borrow());
+    }
+
+    #[test]
+    fn read_only_policy_root_asks_sudo_before_the_question_and_runs_only_the_step() {
+        if password::running_as_root() {
+            return;
+        }
+        let (_dir, policy) = read_only_root("tui-yt-sudo");
+        let log = Log::default();
+        let auth = token(Some("secret-pw"));
+        let mut confirm = |q: &str| -> Result<bool> {
+            log.borrow_mut().push(format!("confirm {q}"));
+            Ok(true)
+        };
+        let result = change_youtube(YoutubeChange::Unblock, &policy, Some(&auth), true, &mut confirm, fake(&log, false, true));
+        unlock(&policy);
+        assert!(result.unwrap());
+        assert_eq!(
+            *log.borrow(),
+            [
+                "sudo set up",
+                "sudo prompt",
+                "confirm Unblock YouTube?",
+                "run --elevated-unblock-youtube Some(\"secret-pw\")",
+            ]
+        );
+    }
+
+    #[test]
+    fn block_sends_no_password_and_a_cached_ticket_is_not_prompted() {
+        if password::running_as_root() {
+            return;
+        }
+        let (_dir, policy) = read_only_root("tui-yt-cached");
+        let log = Log::default();
+        let auth = token(Some("pw"));
+        let result = change_youtube(YoutubeChange::Block, &policy, Some(&auth), true, &mut |_| Ok(true), fake(&log, true, false));
+        unlock(&policy);
+        assert!(result.unwrap());
+        assert_eq!(*log.borrow(), ["sudo set up", "run --elevated-block-youtube None"]);
+    }
+
+    #[test]
+    fn sudo_refused_stops_before_the_question_and_says_what_to_run() {
+        if password::running_as_root() {
+            return;
+        }
+        let (_dir, policy) = read_only_root("tui-yt-refused");
+        let log = Log::default();
+        let mut asked = false;
+        let err = change_youtube(YoutubeChange::Block, &policy, None, true, &mut |_| { asked = true; Ok(true) }, fake(&log, false, false)).unwrap_err();
+        unlock(&policy);
+        assert!(!asked, "confirmed before sudo was ready");
+        let text = format!("{err:#}");
+        assert!(text.contains("Nothing changed"), "{text}");
+        assert!(text.contains("sudo limit-computer-time-tui --block-youtube"), "{text}");
+        assert_eq!(*log.borrow(), ["sudo set up", "sudo prompt"]);
+    }
+
+    #[test]
+    fn no_terminal_never_starts_sudo() {
+        if password::running_as_root() {
+            return;
+        }
+        let (_dir, policy) = read_only_root("tui-yt-notty");
+        let log = Log::default();
+        let err = change_youtube(YoutubeChange::Unblock, &policy, None, false, &mut |_| Ok(true), fake(&log, true, true)).unwrap_err();
+        unlock(&policy);
+        let text = format!("{err:#}");
+        assert!(text.contains("no terminal"), "{text}");
+        assert!(text.contains("sudo limit-computer-time-tui --unblock-youtube"), "{text}");
+        assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn declining_the_question_changes_nothing() {
+        if password::running_as_root() {
+            return;
+        }
+        let (_dir, policy) = read_only_root("tui-yt-decline");
+        let log = Log::default();
+        let changed = change_youtube(YoutubeChange::Block, &policy, None, true, &mut |_| Ok(false), fake(&log, true, true)).unwrap();
+        unlock(&policy);
+        assert!(!changed);
+        assert!(!log.borrow().iter().any(|l| l.starts_with("run")));
+    }
+
+    #[test]
+    fn writable_dir_with_a_root_only_file_falls_back_to_sudo() {
+        use std::os::unix::fs::PermissionsExt;
+        if password::running_as_root() {
+            return;
+        }
+        let dir = lct_common::testutil::TempDir::new("tui-yt-fallback");
+        let policy = PolicyPaths::under(dir.path());
+        fs::create_dir_all(policy.firefox.parent().unwrap()).unwrap();
+        fs::write(&policy.firefox, "{}").unwrap();
+        fs::set_permissions(&policy.firefox, fs::Permissions::from_mode(0o000)).unwrap();
+        let log = Log::default();
+        let result = change_youtube(YoutubeChange::Block, &policy, None, true, &mut |_| Ok(true), fake(&log, false, true));
+        fs::set_permissions(&policy.firefox, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(result.unwrap());
+        assert_eq!(*log.borrow(), ["sudo set up", "sudo prompt", "run --elevated-block-youtube None"]);
+    }
+
+    /// Only actions that write outside the user's home may elevate. Every
+    /// other action works on the user's own files or user services.
+    #[test]
+    fn only_the_youtube_toggle_may_elevate() {
+        fn root_items(items: &[Item], out: &mut Vec<&'static str>) {
+            for item in items {
+                match item {
+                    Item::Root(label, ..) => out.push(label),
+                    Item::Group(_, children) => root_items(children, out),
+                    Item::Action(..) => {}
+                }
+            }
+        }
+        let mut found = Vec::new();
+        root_items(MENU, &mut found);
+        assert_eq!(found, ["Block/unblock YouTube"]);
+    }
+
+    #[test]
+    fn needs_sudo_shows_in_the_label_only_when_it_does() {
+        let items = [
+            Item::Root("Root thing", |_| Ok(()), || true),
+            Item::Root("Writable thing", |_| Ok(()), || false),
+            Item::Action("Plain", |_| Ok(())),
+        ];
+        assert_eq!(
+            shown_labels(&items, false),
+            ["Root thing (needs sudo)", "Writable thing", "Plain", "Back"]
+        );
+    }
+
+    #[test]
+    fn internal_flags_take_nothing_else() {
+        assert_eq!(
+            parse_cli(&args(&[ELEVATED_UNBLOCK])).unwrap().command,
+            Cmd::Elevated(YoutubeChange::Unblock)
+        );
+        assert_eq!(
+            parse_cli(&args(&[ELEVATED_BLOCK])).unwrap().command,
+            Cmd::Elevated(YoutubeChange::Block)
+        );
+        assert!(parse_cli(&args(&[ELEVATED_UNBLOCK, "--password", "pw"])).is_err());
+        assert!(parse_cli(&args(&[ELEVATED_BLOCK, "--json"])).is_err());
+        assert!(!USAGE.contains("--elevated"));
+    }
 }

@@ -1,9 +1,11 @@
 //! Block YouTube through system browser policies.
 //!
 //! Policies live under `/etc`, which a child's non-root terminal cannot
-//! change. Writing them needs root; callers turn a permission error into a
-//! "run with sudo" message. Existing policy files are merged into, never
-//! overwritten, and unblocking removes only the entries listed here.
+//! change. Writing them needs root unless an admin made the directories
+//! writable; [`writable`] tells which, and callers elevate through
+//! [`crate::elevate`] only when it is false. Existing policy files are merged
+//! into, never overwritten, and unblocking removes only the entries listed
+//! here.
 
 use std::fs;
 use std::io;
@@ -63,12 +65,35 @@ impl PolicyPaths {
 
     /// `/`, or `$LCT_POLICY_ROOT` when set.
     pub fn system() -> Self {
-        let root = std::env::var_os(POLICY_ROOT_ENV)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        Self::under(&root)
+        Self::under(&test_root().unwrap_or_else(|| PathBuf::from("/")))
     }
+
+    /// The directories a block or unblock writes into (files are replaced by
+    /// rename, so it is the directories that must be writable).
+    fn dirs(&self) -> impl Iterator<Item = &Path> {
+        self.firefox
+            .parent()
+            .into_iter()
+            .chain(self.chromium_dirs.iter().map(PathBuf::as_path))
+    }
+}
+
+/// `$LCT_POLICY_ROOT`, when set: a test location instead of `/`.
+pub fn test_root() -> Option<PathBuf> {
+    std::env::var_os(POLICY_ROOT_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// True when this process can block and unblock without root: every policy
+/// directory, or the nearest part of it that exists, is writable. False
+/// means root is needed (normally: `/etc`, not running as root).
+pub fn writable(paths: &PolicyPaths) -> bool {
+    paths.dirs().all(|dir| {
+        dir.ancestors()
+            .find(|p| p.exists())
+            .is_some_and(crate::elevate::can_write)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +101,9 @@ pub enum BlockState {
     Blocked,
     Unblocked,
     Partial,
+    /// A policy file or directory could not be read (for example a
+    /// root-only `policies.json`), so the state is not known.
+    Unknown,
 }
 
 impl BlockState {
@@ -84,6 +112,7 @@ impl BlockState {
             BlockState::Blocked => "blocked",
             BlockState::Unblocked => "not blocked",
             BlockState::Partial => "partly blocked (run block again)",
+            BlockState::Unknown => "unknown (a policy file is not readable by this account)",
         }
     }
 }
@@ -144,7 +173,15 @@ pub fn unblock(paths: &PolicyPaths) -> Result<()> {
 }
 
 pub fn status(paths: &PolicyPaths) -> BlockState {
-    let firefox = read_json(&paths.firefox)
+    fn unreadable<T>(result: &Result<T>) -> bool {
+        result.as_ref().err().is_some_and(is_permission_error)
+    }
+
+    let firefox = read_json(&paths.firefox);
+    if unreadable(&firefox) {
+        return BlockState::Unknown;
+    }
+    let firefox = firefox
         .ok()
         .flatten()
         .and_then(|v| v.pointer("/policies/WebsiteFilter/Block").cloned())
@@ -152,7 +189,11 @@ pub fn status(paths: &PolicyPaths) -> BlockState {
 
     let mut checks = vec![firefox];
     for dir in &paths.chromium_dirs {
-        let blocked = files_with_key(dir, "URLBlocklist")
+        let files = files_with_key(dir, "URLBlocklist");
+        if unreadable(&files) {
+            return BlockState::Unknown;
+        }
+        let blocked = files
             .unwrap_or_default()
             .iter()
             .filter_map(|f| read_json(f).ok().flatten())
@@ -170,7 +211,7 @@ pub fn status(paths: &PolicyPaths) -> BlockState {
 }
 
 /// True for a permission error anywhere in the chain, so callers can say
-/// "run with sudo".
+/// what to run instead.
 pub fn is_permission_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
@@ -415,6 +456,20 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_policy_file_reports_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::password::running_as_root() {
+            return; // root reads everything
+        }
+        let (_dir, paths) = setup("yt-unreadable");
+        write(&paths.firefox, json!({}));
+        fs::set_permissions(&paths.firefox, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(status(&paths), BlockState::Unknown);
+        fs::set_permissions(&paths.firefox, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(status(&paths), BlockState::Unblocked);
+    }
+
+    #[test]
     fn invalid_json_is_left_alone_with_a_clear_error() {
         let (_dir, paths) = setup("yt-invalid");
         fs::create_dir_all(paths.firefox.parent().unwrap()).unwrap();
@@ -422,6 +477,27 @@ mod tests {
         let err = block(&paths).unwrap_err();
         assert!(format!("{err:#}").contains("not valid JSON"));
         assert_eq!(fs::read_to_string(&paths.firefox).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn writable_probe_sees_the_nearest_existing_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, paths) = setup("yt-writable");
+        // Nothing exists yet below the root: the root decides.
+        assert!(writable(&paths));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let locked = writable(&paths);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(locked, crate::password::running_as_root());
+
+        // One existing policy directory that is read-only is enough to need root.
+        let chrome = &paths.chromium_dirs[1];
+        fs::create_dir_all(chrome).unwrap();
+        fs::set_permissions(chrome, fs::Permissions::from_mode(0o555)).unwrap();
+        let one_locked = writable(&paths);
+        fs::set_permissions(chrome, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(one_locked, crate::password::running_as_root());
+        assert!(writable(&paths));
     }
 
     #[test]

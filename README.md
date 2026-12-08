@@ -53,6 +53,10 @@ session) and drives `--break`, `--cancel-break`, `--add-minutes`,
 `--reset-today` and `--status` against it. It needs the `lct` binary, which
 the command above builds.
 
+`limit-computer-time-tui/tests/sudo_cli.rs` checks the root-needing YouTube
+block from the menu and the command line on a pseudo-terminal, with a fake
+sudo and a read-only temp policy root (see [Managing over SSH](#managing-over-ssh)).
+
 `timer-overlay` needs `gtk-layer-shell` to build; the other crates do not.
 
 The overlay's click-through test runs the real overlay in a private headless
@@ -108,7 +112,10 @@ LCT_PASSWORD='old' LCT_NEW_PASSWORD='new' limit-computer-time-tui --set-password
 ```
 
 A password given by flag or environment is checked once, with no retry.
-Under `sudo`, the password file of the user who ran `sudo` is used.
+Under `sudo`, the password file of the user who ran `sudo` is used. Setting
+the password never needs root; if an earlier run under `sudo` left
+`~/.config/lct` owned by root, the TUI says how to give it back
+(`sudo chown -R "$USER": ~/.config/lct`) rather than using sudo for it.
 
 The files live in the child's own home, so a child who knows how to edit or
 delete them, or stop the user service, can still get around LCT.
@@ -191,14 +198,13 @@ earlier day, so "add 30 minutes" cannot carry over to tomorrow.
 ## Block YouTube
 
 ```bash
-sudo limit-computer-time-tui --block-youtube
-sudo limit-computer-time-tui --unblock-youtube    # asks for the password
+limit-computer-time-tui --block-youtube      # asks for the sudo password
+limit-computer-time-tui --unblock-youtube    # asks for the parent password, then sudo
 limit-computer-time-tui --youtube-status
 ```
 
-The TUI menu has the same toggle (`Block/unblock YouTube`); it also needs
-root, so the `sudo` commands above are usually simpler. The block uses system
-browser policies, which a non-root terminal cannot change:
+The TUI menu has the same toggle (`Browsers > Block/unblock YouTube`). The
+block uses system browser policies:
 
 - Firefox: `WebsiteFilter.Block` in `/etc/firefox/policies/policies.json`
 - Chromium: `URLBlocklist` in `/etc/chromium/policies/managed/`
@@ -211,10 +217,65 @@ already has a `URLBlocklist`, otherwise into `lct-youtube.json`. Unblocking
 removes only these entries and deletes files and keys that become empty.
 Restart open browsers to apply a change.
 
-Writing to `/etc` needs root. Without it the command stops with
-"run with sudo"; LCT never calls `sudo` itself. For testing,
-`LCT_POLICY_ROOT=/some/dir` puts the policy files under that directory
-instead of `/`.
+Writing to `/etc` needs root, and this is the only thing in LCT that does.
+Run the commands as the normal user; they ask for root themselves (see
+[Managing over SSH](#managing-over-ssh)). When already root, or when the
+policy directories are writable (an admin gave them to this account), no
+sudo is used. A command that would change nothing ("already blocked") does
+not ask for sudo either.
+
+## Managing over SSH
+
+Everything works from a plain terminal, so a parent can manage a child's
+machine over SSH. No graphical prompt is ever shown.
+
+```bash
+ssh -t <user>@<host> limit-computer-time-tui                   # the menu
+ssh -t <user>@<host> limit-computer-time-tui --block-youtube   # one command
+```
+
+Run LCT as the account whose limits you are setting, not as root: the
+service, overlay, browser launchers and lock screen timer are that
+account's own files and user services and need no root. Starting the menu
+with `sudo` would put those settings into root's account instead; the menu
+warns when it is run that way.
+
+Only the YouTube block writes outside the home directory. For it, the TUI:
+
+1. checks whether it can write the policy files at all (already root, or
+   the directories are writable); if so it just does it;
+2. otherwise says so, and before asking "Block YouTube?" makes sure sudo
+   works: a still-valid sudo ticket is reused (`sudo -n true`), else
+   `sudo -v` asks for the sudo password once, on the terminal. The menu
+   label reads `Block/unblock YouTube (needs sudo)` in that case;
+3. runs only that one step as root, as `sudo -- <this program> <internal
+   flag>`; the rest of the TUI keeps running as the normal user;
+4. reads the policy files back and shows the real state ("YouTube is now
+   blocked").
+
+sudo asks for its own password on the terminal; LCT never sees, stores or
+logs it. One prompt per session is enough while sudo's ticket is valid
+(sudo's `timestamp_timeout`, 5 minutes by default). For an unblock the
+parent password is checked first, then sent to the root step on its
+standard input (never on the command line or in the environment), and the
+root step checks it again against the same password file, so going through
+sudo does not get round it. The account used must be allowed to use sudo.
+
+When it cannot get root, nothing changes, the reason stays on screen until
+Enter (in the menu), and it says what to run instead:
+
+- no terminal (piped input, a script, `ssh` without `-t`): run it from a
+  terminal (`ssh -t`), or as root: `sudo limit-computer-time-tui --block-youtube`;
+- wrong sudo password three times, or the account is not in sudoers (sudo
+  prints which): try again, or use an account that may use sudo.
+
+For tests only: `LCT_POLICY_ROOT=/some/dir` puts the policy files under that
+directory instead of `/`, and `LCT_SUDO=/path/to/stand-in` replaces sudo.
+`LCT_SUDO` is ignored unless `LCT_POLICY_ROOT` is set too, and with
+`LCT_POLICY_ROOT` set the real sudo is never used (it would drop the
+setting and write to `/etc`). `limit-computer-time-tui/tests/sudo_cli.rs`
+drives the menu and the commands on a pseudo-terminal with the stand-in
+`tests/fake-sudo.sh`; nothing runs the real sudo or touches `/etc`.
 
 ## Browser pause gate
 
