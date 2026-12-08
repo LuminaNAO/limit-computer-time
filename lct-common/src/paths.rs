@@ -11,8 +11,8 @@ pub struct Paths {
     pub state: PathBuf,
     /// Requests to the daemon, one JSON file each (see `request`).
     pub requests: PathBuf,
+    /// Held by the running daemon (see `instance`).
     pub instance_lock: PathBuf,
-    pub overlay_pid: PathBuf,
     pub password: PathBuf,
 }
 
@@ -31,7 +31,6 @@ impl Paths {
             state: config_dir.join("state.json"),
             requests: config_dir.join("requests"),
             instance_lock: config_dir.join("lct.lock"),
-            overlay_pid: config_dir.join("overlay.pid"),
             password: config_dir.join("password"),
             config_dir,
         }

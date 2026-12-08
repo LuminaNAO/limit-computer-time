@@ -1,6 +1,3 @@
-use std::fs::File;
-use std::os::unix::io::AsRawFd;
-use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,6 +7,7 @@ use chrono::Local;
 use browser_gate::Gate;
 use lct_common::config::{Config, MAX_DAILY_MINUTES};
 use lct_common::desktop::{is_screen_locked, lock_screen, play_alarm};
+use lct_common::instance;
 use lct_common::password;
 use lct_common::paths::Paths;
 use lct_common::request::{self, Request, RequestKind, RequestOutcome};
@@ -253,7 +251,7 @@ fn main() -> Result<()> {
     let paths = Paths::new()?;
     std::fs::create_dir_all(&paths.config_dir).context("failed to create config directory")?;
 
-    let _lock = acquire_instance_lock(&paths.instance_lock)?;
+    let _lock = instance::acquire(&paths.instance_lock)?;
 
     let mut config = Config::load_and_migrate(&paths.config);
     let today = Local::now().date_naive();
@@ -490,20 +488,6 @@ fn sync_browser_policy(
             Err(e) => eprintln!("lct: could not enable browsers: {e}"),
         },
     }
-}
-
-fn acquire_instance_lock(path: &Path) -> Result<File> {
-    let file = File::create(path)
-        .with_context(|| format!("failed to open lock file {}", path.display()))?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            anyhow::bail!("another lct instance is already running; exiting");
-        }
-        return Err(anyhow::Error::new(err).context("failed to acquire instance lock"));
-    }
-    Ok(file)
 }
 
 /// Follow a budget edit while keeping the time already used today, so

@@ -1,6 +1,6 @@
 [package]
 name = "lct"
-version = "7.0.0"
+version = "8.0.0"
 edition = "2021"
 description = "Daily desktop time budget daemon for KDE Plasma on Wayland"
 license = "AGPL-3.0-or-later"
@@ -10,6 +10,5 @@ repository = "https://codeberg.org/LuminaNAO/limit-computer-time"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 serde_json = "1"
-libc = "0.2"
 browser-gate = { path = "../browser-gate" }
 lct-common = { path = "../lct-common" }

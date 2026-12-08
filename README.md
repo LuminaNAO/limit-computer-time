@@ -12,7 +12,7 @@ License: AGPL-3.0-or-later.
 
 - `lct`: the user service daemon. Owns the timer, state persistence, lock detection, audio cues, and relock grace policy.
 - `timer-overlay`: a GTK layer-shell overlay that reads daemon state from disk and renders the countdown.
-- `limit-computer-time-tui`: an SSH-friendly terminal configurator and installer for the per-user systemd service, Plasma/XDG autostart entries, optional KDE lock-screen timer integration, the browser pause gate, the parent password and the YouTube block.
+- `limit-computer-time-tui`: an SSH-friendly terminal configurator and installer for the per-user systemd units (daemon and overlay), optional KDE lock-screen timer integration, the browser pause gate, the parent password and the YouTube block.
 - `browser-gate`: pauses and resumes web browsers for a restricted account by rewriting user-level `.desktop` launchers (no root). Driven from the TUI and, when configured, automatically by the daemon.
 - `lct-common`: library shared by the three binaries above (config and state files, password, known browsers, YouTube policies, lock/sound/speech helpers).
 
@@ -52,6 +52,11 @@ a temporary HOME with an empty `PATH` (so it cannot lock or query the
 session) and drives `--break`, `--cancel-break`, `--add-minutes`,
 `--reset-today` and `--status` against it. It needs the `lct` binary, which
 the command above builds.
+
+`limit-computer-time-tui/tests/service_cli.rs` drives "Stop service now" and
+"Start service now" on a pseudo-terminal with a logging stand-in for
+`systemctl`, a stale v7 `overlay.pid` and decoy processes named like session
+processes, and checks that nothing is signalled.
 
 `limit-computer-time-tui/tests/sudo_cli.rs` checks the root-needing YouTube
 block from the menu and the command line on a pseudo-terminal, with a fake
@@ -123,11 +128,14 @@ delete them, or stop the user service, can still get around LCT.
 ## TUI menu
 
 `limit-computer-time-tui` opens the menu (after the password, if one is set).
-A status line above the menu shows the time left today, whether a break is
-running and whether browsers are paused. Groups open a submenu; `Back` (or
+A status line above the menu shows whether the service is running or stopped,
+the time left today, whether a break is running and whether browsers are
+paused. Groups open a submenu; `Back` (or
 Esc) returns to the menu above, `Exit` leaves. Type to filter the entries.
 
 ```text
+Stop service now
+Start service now
 Have a break now
 Cancel break
 Limits >                 Set daily time budget, Add extra time today,
@@ -145,12 +153,18 @@ Overlay and sound >      Set overlay position, Enable/disable overlay,
                          Enable/disable audio cues, Install/update lock
                          screen timer, Remove lock screen timer
 Tests >                  Test time alert now, Test alarm now, Test lock now
-Service >                Enable/disable autostart service, Start service
-                         now, Stop service now
+Service >                Enable/disable autostart service
 Password >               Set/change password, Remove password
 Exit
 ```
 
+- **Stop service now** runs `systemctl --user stop lct.service
+  lct-overlay.service`: systemd stops the daemon and the overlay and nothing
+  else. LCT never signals a process itself. A daemon started by hand outside
+  the service is reported, not stopped. Autostart stays as it is, so the
+  service comes back at the next login.
+- **Start service now** installs the units if needed and starts the daemon
+  and, when enabled, the overlay.
 - **Cancel break** ends a running break, a manual one or a forced
   maximum-stint break, and starts a fresh stint, so the next forced break is
   a full stint away. With no break running it says so and changes nothing.
@@ -316,8 +330,10 @@ browser-gate test            # preview the notice a child sees
 Without `--browser`, the browser list is `[browsers].names` from
 `~/.config/lct/config.toml` (default: every supported browser). Browsers that
 are not installed are skipped. State and log live in
-`~/.config/browser-gate/`. Closing running browsers uses a graceful `TERM`
-(`pkill -x`), so sessions are kept.
+`~/.config/browser-gate/`. Closing running browsers sends a graceful `TERM`,
+so sessions are kept, and only to this user's processes whose name and
+executable are exactly the browser's process name (never a thread, never a
+process that only renamed itself).
 
 ### Supported browsers
 
@@ -434,7 +450,11 @@ The TUI's `Have a break now` action (and `--break N`) sends a break request thro
 
 ## Service
 
-The TUI installs `~/.config/systemd/user/lct.service` for the daemon:
+The TUI installs two systemd user units. systemd owns both processes: Stop
+service is `systemctl --user stop` of these two units, and LCT never finds a
+process by pid file or name to signal it.
+
+`~/.config/systemd/user/lct.service`, the daemon:
 
 ```ini
 [Unit]
@@ -442,7 +462,7 @@ Description=Limit Computer Time
 After=graphical-session.target
 
 [Service]
-ExecStart=lct
+ExecStart=/usr/bin/lct
 Restart=on-failure
 RestartSec=5
 
@@ -450,7 +470,36 @@ RestartSec=5
 WantedBy=default.target
 ```
 
-The TUI also installs `~/.config/autostart/lct-overlay.desktop` when the overlay is enabled. The overlay is intentionally started by Plasma/XDG autostart instead of the systemd user service, because GTK/Wayland clients need the graphical session environment from the compositor. When `Start service now` is run from a Plasma terminal with `WAYLAND_DISPLAY` set, the TUI also starts the overlay immediately; over SSH, the overlay will appear after the next graphical login.
+`~/.config/systemd/user/lct-overlay.service`, the countdown overlay:
+
+```ini
+[Unit]
+Description=Limit Computer Time countdown overlay
+PartOf=lct.service graphical-session.target
+After=lct.service graphical-session.target xdg-desktop-autostart.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+ExecStart=/usr/bin/timer-overlay --state-file /home/<user>/.config/lct/state.json --position bottom-right
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=lct.service xdg-desktop-autostart.target
+```
+
+The overlay starts with the daemon and with the graphical session, and stops
+with either (`PartOf=`). It needs the compositor's `WAYLAND_DISPLAY`, which
+Plasma passes to the user manager at login; when only SSH is logged in the
+unit is skipped and the TUI says the overlay comes with the next graphical
+login. No other unit depends on `lct.service`, so stopping it touches nothing
+else of the session. Enabling or disabling the overlay enables or disables
+its unit.
+
+An install from v7 or earlier is updated the first time the v8 menu opens:
+the units are written, the old `~/.config/autostart/lct-overlay.desktop` and
+`~/.config/lct/overlay.pid` are removed, and an overlay started from that
+autostart entry is stopped through its systemd unit.
 
 Enable and start the daemon through the TUI, or manually:
 
@@ -459,7 +508,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now lct.service
 ```
 
-`lct` and `timer-overlay` must be available either as sibling binaries in the same directory or through `PATH`. If installed through the TUI from a release build, the generated service and desktop entry use the sibling binaries from that build directory.
+`lct` and `timer-overlay` must be available either as sibling binaries in the same directory or through `PATH`. If installed through the TUI from a release build, the generated units use the sibling binaries from that build directory.
 
 ## Runtime Behavior
 
@@ -468,7 +517,7 @@ systemctl --user enable --now lct.service
 - Counts down only while the screen is unlocked.
 - Treats long loop gaps as suspend/resume and does not charge the suspended time.
 - Persists remaining time to `state.json`.
-- Shows a layer-shell overlay when enabled through the XDG autostart entry.
+- Shows a layer-shell overlay when enabled, through `lct-overlay.service`.
 - Announces remaining time at each hour boundary, 30 minutes, 15 minutes, and 5 minutes when audio is enabled.
 - Plays an alarm cue every 10 seconds while 5 minutes or less are left (it stops if a parent adds time). LCT first tries installed KDE/Freedesktop sound files through `pw-play` or `paplay`, then falls back to `canberra-gtk-play` sound events.
 - The TUI has separate `Test time alert now` and `Test alarm now` actions so speech and alarm playback can be checked independently.

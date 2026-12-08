@@ -25,6 +25,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 use lct_common::browsers::{self, KnownBrowser};
+use lct_common::procs;
 use lct_common::state::unix_now;
 
 pub const MARKER: &str = "# browser-gate: generated override — delete this file to re-enable";
@@ -133,17 +134,21 @@ pub struct Gate {
     /// Rebuild the KDE menu cache, start the auto-resume sleeper, launch
     /// browsers and play sounds. Off in tests so they touch only temp files.
     pub desktop_effects: bool,
-    /// The `pkill` used to close running browsers (resolved through `PATH`),
-    /// or None to never close anything. Tests point it at a stand-in.
-    pub pkill: Option<PathBuf>,
+    /// Closes this user's processes with exactly this name and returns
+    /// whether any was closed ([`procs::terminate_own`]), or None to never
+    /// close anything. Tests put a stand-in here.
+    pub close: Option<Closer>,
 }
+
+/// See [`Gate::close`].
+pub type Closer = Box<dyn Fn(&str) -> bool>;
 
 impl Gate {
     pub fn new() -> Result<Self> {
         Ok(Self {
             paths: GatePaths::new()?,
             desktop_effects: true,
-            pkill: Some(PathBuf::from("pkill")),
+            close: Some(Box::new(|name| procs::terminate_own(name) > 0)),
         })
     }
 
@@ -476,25 +481,20 @@ impl Gate {
             .spawn();
     }
 
-    /// `pkill -TERM -x` the processes of each browser (a graceful close
-    /// keeps the session). The process name comes from the known-browser
-    /// table: closing `brave-browser` ends the `brave` process. Returns the
-    /// browsers that had something to close.
+    /// SIGTERM the processes of each browser (a graceful close keeps the
+    /// session). The process name comes from the known-browser table:
+    /// closing `brave-browser` ends the `brave` process. Only this user's
+    /// processes whose name and executable are exactly that name are
+    /// signalled. Returns the browsers that had something to close.
     fn close_running(&self, list: &[&'static KnownBrowser]) -> Vec<String> {
-        let Some(pkill) = &self.pkill else {
+        let Some(close) = &self.close else {
             return Vec::new();
         };
         list.iter()
             .filter(|browser| {
                 let mut any = false;
                 for process in browser.processes {
-                    any |= Command::new(pkill)
-                        .args(["-TERM", "-x", process])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success());
+                    any |= close(process);
                 }
                 any
             })
@@ -610,7 +610,7 @@ mod tests {
         Gate {
             paths: GatePaths::under(&root.join("config"), &root.join("data"), &system),
             desktop_effects: false,
-            pkill: None,
+            close: None,
         }
     }
 
@@ -618,22 +618,17 @@ mod tests {
         browsers::find(id).unwrap()
     }
 
-    /// A `pkill` stand-in that only logs its arguments and says "matched"
-    /// for the process names in `matches`. Nothing real is ever signalled.
-    fn fake_pkill(dir: &TempDir, matches: &[&str]) -> (PathBuf, PathBuf) {
-        let script = dir.path().join("fake-pkill");
-        let log = dir.path().join("pkill.log");
-        let names = matches.join(" ");
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\nfor n in {names}; do [ \"$3\" = \"$n\" ] && exit 0; done\nexit 1\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        (script, log)
+    /// A closer stand-in that only logs the names it is asked for and says
+    /// "closed" for those in `matches`. Nothing real is ever signalled.
+    fn fake_close(matches: &[&'static str]) -> (Closer, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = log.clone();
+        let matches = matches.to_vec();
+        let close: Closer = Box::new(move |name| {
+            seen.borrow_mut().push(name.to_string());
+            matches.contains(&name)
+        });
+        (close, log)
     }
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -692,13 +687,12 @@ mod tests {
     fn closing_signals_each_browsers_real_process() {
         let dir = TempDir::new("gate-close");
         let mut gate = gate(&dir);
-        let (pkill, log) = fake_pkill(&dir, &["brave"]);
-        gate.pkill = Some(pkill);
+        let (close, log) = fake_close(&["brave"]);
+        gate.close = Some(close);
 
         gate.pause(&names(&["firefox", "brave-browser", "google-chrome", "librewolf"]), None, false, "bg")
             .unwrap();
-        let calls = fs::read_to_string(&log).unwrap();
-        assert_eq!(calls, "-TERM -x firefox\n-TERM -x brave\n-TERM -x chrome\n");
+        assert_eq!(*log.borrow(), ["firefox", "brave", "chrome"]);
         let gate_log = fs::read_to_string(&gate.paths.log).unwrap();
         assert!(gate_log.contains("closed running: brave-browser"), "{gate_log}");
     }
@@ -707,10 +701,10 @@ mod tests {
     fn keep_closes_nothing() {
         let dir = TempDir::new("gate-keep");
         let mut gate = gate(&dir);
-        let (pkill, log) = fake_pkill(&dir, &["brave"]);
-        gate.pkill = Some(pkill);
+        let (close, log) = fake_close(&["brave"]);
+        gate.close = Some(close);
         gate.pause(&names(&["brave-browser"]), None, true, "bg").unwrap();
-        assert!(!log.exists());
+        assert!(log.borrow().is_empty());
     }
 
     #[test]

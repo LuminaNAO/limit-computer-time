@@ -2,8 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::thread;
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use dialoguer::{Confirm, FuzzySelect, Input, MultiSelect, Select};
@@ -15,11 +13,13 @@ use lct_common::elevate::{self, Plan, Refused, Sudo, SystemSudo};
 use lct_common::password::{self, Authorized, TerminalPrompt};
 use lct_common::paths::Paths;
 use lct_common::request::{self, RequestKind, RequestOutcome};
-use lct_common::state::{format_hms, state_is_stale, State};
+use lct_common::state::{format_hms, State};
 use lct_common::youtube::{self, PolicyPaths};
 
 const SERVICE_NAME: &str = "lct.service";
-const OVERLAY_DESKTOP_FILE: &str = "lct-overlay.desktop";
+const OVERLAY_SERVICE_NAME: &str = "lct-overlay.service";
+/// The unit systemd generates for v7's `~/.config/autostart/lct-overlay.desktop`.
+const V7_OVERLAY_AUTOSTART_UNIT: &str = "app-lct\\x2doverlay@autostart.service";
 const PLASMA_DESKTOP_SHELL_PACKAGE: &str = "org.kde.plasma.desktop";
 const LEGACY_LCT_LOCKSCREEN_PACKAGE: &str = "org.lct.lockscreen.desktop";
 const QML_XHR_ENV_FILE: &str = "lct.conf";
@@ -268,7 +268,7 @@ fn run(args: &[String]) -> Result<i32> {
 fn print_status(json: bool) -> Result<()> {
     let cfg = load_config();
     let state = State::load(&paths().state);
-    let running = state.is_some() && !state_is_stale(&paths().state);
+    let running = daemon_running();
     let browsers = gate_status(&cfg.browsers);
     if json {
         let value = match state.filter(|_| running) {
@@ -290,7 +290,7 @@ fn print_status(json: bool) -> Result<()> {
                 "message": st.message,
             }),
             None => serde_json::json!({
-                "daemon_running": false,
+                "daemon_running": running,
                 "browsers_paused": browsers.is_locked(),
             }),
         };
@@ -301,16 +301,17 @@ fn print_status(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// One line: time left today, break or not, browsers paused or not.
+/// One line: service running or stopped (the daemon holds its instance
+/// lock), time left today, break or not, browsers paused or not.
 fn status_line(state: Option<&State>, running: bool, browsers: &str) -> String {
-    let today = match state {
-        Some(_) if !running => "daemon not running".to_string(),
-        None => "daemon not running".to_string(),
-        Some(st) => {
+    let today = match (running, state) {
+        (false, _) => "Service (stopped)".to_string(),
+        (true, None) => "Service (running) | starting".to_string(),
+        (true, Some(st)) => {
             let mut today = if st.expired {
-                "time expired".to_string()
+                "Service (running) | time expired".to_string()
             } else {
-                format!("{} left today", format_hms(st.remaining_seconds))
+                format!("Service (running) | {} left today", format_hms(st.remaining_seconds))
             };
             if st.extra_seconds > 0 {
                 today.push_str(&format!(" (incl. {} extra)", format_seconds(st.extra_seconds)));
@@ -583,6 +584,8 @@ const EXIT: &str = "Exit";
 /// The menu, in display order. Labels and handlers live side by side so they
 /// cannot drift apart, and this table is the only dispatch.
 const MENU: &[Item] = &[
+    Item::Action("Stop service now", |_| stop_service()),
+    Item::Action("Start service now", |_| start_service()),
     Item::Action("Have a break now", |_| have_break_now()),
     Item::Action("Cancel break", cancel_break),
     Item::Group(
@@ -638,8 +641,6 @@ const MENU: &[Item] = &[
         "Service",
         &[
             Item::Action("Enable/disable autostart service", |_| toggle_autostart()),
-            Item::Action("Start service now", |_| start_service()),
-            Item::Action("Stop service now", |_| stop_service()),
         ],
     ),
     Item::Group(
@@ -677,6 +678,7 @@ fn menu(auth: Authorized) -> Result<()> {
     }
 
     check_dependencies();
+    migrate_v7_install();
 
     let mut session = Session {
         cfg: load_config(),
@@ -715,7 +717,7 @@ fn run_level(items: &[Item], group: Option<&str>, session: &mut Session) -> Resu
             None => {
                 print_current_settings(&session.cfg);
                 let state = State::load(&paths().state);
-                let running = state.is_some() && !state_is_stale(&paths().state);
+                let running = daemon_running();
                 println!(
                     "{}",
                     status_line(state.as_ref(), running, &gate_status(&session.cfg.browsers).summary())
@@ -924,8 +926,8 @@ fn print_current_settings(cfg: &Config) {
         cfg.time.daily_hours, cfg.time.daily_minutes
     );
     match State::load(&paths().state) {
-        Some(_) if state_is_stale(&paths().state) => {
-            println!("  Remaining today: daemon not running (state file is stale)")
+        Some(_) if !daemon_running() => {
+            println!("  Remaining today: service stopped")
         }
         Some(state) => {
             let status = if state.expired {
@@ -964,7 +966,8 @@ fn print_current_settings(cfg: &Config) {
                 );
             }
         }
-        None => println!("  Remaining today: unknown (daemon not running?)"),
+        None if daemon_running() => println!("  Remaining today: unknown (service starting)"),
+        None => println!("  Remaining today: service stopped"),
     }
     println!(
         "  Overlay: {} ({})",
@@ -1443,7 +1446,11 @@ fn set_overlay_position(cfg: &mut Config) -> Result<()> {
         .interact()?;
     cfg.overlay.position = positions[idx].to_string();
     save_config(cfg)?;
-    sync_overlay_autostart(cfg)?;
+    if service_path().exists() {
+        write_units(cfg)?;
+        // systemd restarts its own unit, only if it is running.
+        run_systemctl(&["try-restart", OVERLAY_SERVICE_NAME])?;
+    }
     println!("Position set to: {}", cfg.overlay.position);
     Ok(())
 }
@@ -1454,9 +1461,12 @@ fn toggle_overlay(cfg: &mut Config) -> Result<()> {
         .default(cfg.overlay.enabled)
         .interact()?;
     save_config(cfg)?;
-    sync_overlay_autostart(cfg)?;
-    if !cfg.overlay.enabled {
-        stop_overlay_now()?;
+    if service_path().exists() {
+        write_units(cfg)?;
+        sync_overlay_unit(cfg)?;
+        if cfg.overlay.enabled && unit_active(SERVICE_NAME) {
+            start_units(cfg)?;
+        }
     }
     println!("Overlay enabled: {}", cfg.overlay.enabled);
     Ok(())
@@ -1846,16 +1856,17 @@ fn systemd_user_dir() -> PathBuf {
     paths().home.join(".config").join("systemd").join("user")
 }
 
-fn autostart_dir() -> PathBuf {
-    paths().home.join(".config").join("autostart")
-}
-
 fn service_path() -> PathBuf {
     systemd_user_dir().join(SERVICE_NAME)
 }
 
-fn overlay_desktop_path() -> PathBuf {
-    autostart_dir().join(OVERLAY_DESKTOP_FILE)
+fn overlay_service_path() -> PathBuf {
+    systemd_user_dir().join(OVERLAY_SERVICE_NAME)
+}
+
+/// Where v7 put the overlay's XDG autostart entry.
+fn v7_overlay_desktop_path() -> PathBuf {
+    paths().home.join(".config").join("autostart").join("lct-overlay.desktop")
 }
 
 fn plasma_user_shells_dir() -> PathBuf {
@@ -2116,79 +2127,214 @@ fn path_to_file_url(path: &Path) -> String {
     format!("file://{escaped}")
 }
 
-fn install_autostart(cfg: &Config) -> Result<()> {
+/// The user units, written together so they always match this version and
+/// the binaries next to this program. systemd owns both processes: stopping
+/// is `systemctl --user stop` of these two units and nothing else, and no
+/// process is ever found by pid file or name and signalled.
+fn write_units(cfg: &Config) -> Result<()> {
     fs::create_dir_all(systemd_user_dir()).context("Failed to create systemd user directory")?;
-    let bin = find_binary("lct");
+    fs::write(service_path(), daemon_unit(&find_binary("lct")))
+        .context("Failed to write systemd service")?;
+    fs::write(
+        overlay_service_path(),
+        overlay_unit(&find_binary("timer-overlay"), &paths().state, &cfg.overlay.position),
+    )
+    .context("Failed to write overlay service")?;
+    retire_v7_overlay_files()?;
+    run_systemctl(&["daemon-reload"])
+}
 
-    let service_content = format!(
+/// `lct.service`. Stopping it ends the daemon's own control group (the
+/// daemon and what it started: sounds, speech, the browser auto-resume
+/// sleeper) and, through `PartOf=` in the overlay unit, the overlay. No other
+/// unit depends on it, so nothing else of the session is touched.
+fn daemon_unit(bin: &str) -> String {
+    format!(
         r#"[Unit]
 Description=Limit Computer Time
 After=graphical-session.target
 
 [Service]
-ExecStart={bin}
+ExecStart={exec}
 Restart=on-failure
 RestartSec=5
 
 [Install]
 WantedBy=default.target
 "#,
-    );
+        exec = unit_quote(bin)
+    )
+}
 
-    fs::write(service_path(), service_content).context("Failed to write systemd service")?;
-    sync_overlay_autostart(cfg)?;
-    run_systemctl(&["daemon-reload"])?;
-    run_systemctl(&["enable", "--now", SERVICE_NAME])?;
-    start_overlay_now(cfg)?;
+/// `lct-overlay.service`. Started with the graphical session and with
+/// `lct.service`, stopped with either. It needs the compositor's
+/// `WAYLAND_DISPLAY`, which Plasma hands to the user manager at login;
+/// without it (no desktop session yet) the unit is skipped, not failed.
+fn overlay_unit(bin: &str, state: &Path, position: &str) -> String {
+    let exec = [
+        unit_quote(bin),
+        "--state-file".to_string(),
+        unit_quote(&state.to_string_lossy()),
+        "--position".to_string(),
+        unit_quote(position),
+    ]
+    .join(" ");
+    format!(
+        r#"[Unit]
+Description=Limit Computer Time countdown overlay
+PartOf={SERVICE_NAME} graphical-session.target
+After={SERVICE_NAME} graphical-session.target xdg-desktop-autostart.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+ExecStart={exec}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy={SERVICE_NAME} xdg-desktop-autostart.target
+"#
+    )
+}
+
+/// v7 started the overlay from an XDG autostart entry and stopped it by a pid
+/// file. Both go: the overlay is a user unit now and nothing reads pid files.
+/// An overlay v7 started this session runs in the unit systemd made from that
+/// entry; systemd stops that unit, so the new one does not show a second
+/// countdown.
+fn retire_v7_overlay_files() -> Result<()> {
+    if v7_overlay_desktop_path().exists() {
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", V7_OVERLAY_AUTOSTART_UNIT])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    for path in [v7_overlay_desktop_path(), paths().config_dir.join("overlay.pid")] {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("Failed to remove {}", path.display()))
+            }
+        }
+    }
     Ok(())
 }
 
+/// At menu start: an install made by v7 (daemon unit, no overlay unit) gets
+/// the v8 units once, without starting anything.
+fn migrate_v7_install() {
+    if !service_path().exists() || overlay_service_path().exists() {
+        return;
+    }
+    let cfg = load_config();
+    let update = write_units(&cfg).and_then(|()| sync_overlay_unit(&cfg)).and_then(|()| {
+        // The v7 overlay was stopped with its autostart entry; show the new one.
+        if cfg.overlay.enabled && unit_active(SERVICE_NAME) {
+            start_units(&cfg)?;
+        }
+        Ok(())
+    });
+    match update {
+        Ok(()) => println!("Updated the service to v{}: the overlay is now {OVERLAY_SERVICE_NAME}.\n", env!("CARGO_PKG_VERSION")),
+        Err(e) => println!("Note: could not update the service units: {e:#}\n"),
+    }
+}
+
+/// Enable or disable the overlay unit to match the config. Disabling also
+/// stops it (systemd stops its own unit; nothing is signalled by us).
+fn sync_overlay_unit(cfg: &Config) -> Result<()> {
+    if cfg.overlay.enabled {
+        run_systemctl(&["enable", OVERLAY_SERVICE_NAME])
+    } else {
+        run_systemctl(&["disable", "--now", OVERLAY_SERVICE_NAME])
+    }
+}
+
+fn install_autostart(cfg: &Config) -> Result<()> {
+    write_units(cfg)?;
+    run_systemctl(&["enable", SERVICE_NAME])?;
+    sync_overlay_unit(cfg)?;
+    start_units(cfg)
+}
+
 fn remove_autostart() -> Result<()> {
-    if service_path().exists() {
-        let _ = run_systemctl(&["disable", "--now", SERVICE_NAME]);
-        fs::remove_file(service_path()).context("Failed to remove systemd service")?;
+    let mut removed = false;
+    for (unit, path) in [
+        (OVERLAY_SERVICE_NAME, overlay_service_path()),
+        (SERVICE_NAME, service_path()),
+    ] {
+        if path.exists() {
+            let _ = run_systemctl(&["disable", "--now", unit]);
+            fs::remove_file(&path).with_context(|| format!("Failed to remove {}", path.display()))?;
+            removed = true;
+        }
+    }
+    if removed {
         run_systemctl(&["daemon-reload"])?;
     }
+    retire_v7_overlay_files()
+}
 
-    remove_overlay_autostart()?;
+/// Start the daemon, and the overlay when enabled. Without a Wayland session
+/// in the user manager the overlay unit is skipped by its condition.
+fn start_units(cfg: &Config) -> Result<()> {
+    run_systemctl(&["start", SERVICE_NAME])?;
+    // systemd returns once the program is started; the daemon takes its lock
+    // a moment later. Wait for it so the status shown next is right.
+    for _ in 0..30 {
+        if daemon_running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !cfg.overlay.enabled {
+        return Ok(());
+    }
+    run_systemctl(&["start", OVERLAY_SERVICE_NAME])?;
+    if !unit_active(OVERLAY_SERVICE_NAME) {
+        println!(
+            "The overlay is not running: the user manager has no Wayland session yet \
+(for example only SSH is logged in). It starts with the next graphical login."
+        );
+    }
     Ok(())
 }
 
 fn start_service() -> Result<()> {
     let cfg = load_config();
-    if !service_path().exists() {
-        install_autostart(&cfg)?;
+    if service_path().exists() {
+        write_units(&cfg)?;
+        sync_overlay_unit(&cfg)?;
+        start_units(&cfg)?;
     } else {
-        sync_overlay_autostart(&cfg)?;
-        run_systemctl(&["daemon-reload"])?;
-        run_systemctl(&["start", SERVICE_NAME])?;
-        start_overlay_now(&cfg)?;
+        install_autostart(&cfg)?;
     }
     println!("Service started.");
     Ok(())
 }
 
+/// `systemctl --user stop lct.service lct-overlay.service`: systemd stops
+/// its own two units (the overlay would follow the daemon through `PartOf=`
+/// anyway; naming it also covers an overlay started on its own). Nothing else
+/// is stopped and no process is signalled by this program.
 fn stop_service() -> Result<()> {
-    stop_overlay_now()?;
-
-    // Keep going if the unit is missing or the stop fails: a daemon started
-    // outside systemd still needs to be killed below either way.
-    if let Err(e) = run_systemctl(&["stop", SERVICE_NAME]) {
-        eprintln!("Note: {e}");
+    if service_path().exists() {
+        if overlay_service_path().exists() {
+            run_systemctl(&["stop", SERVICE_NAME, OVERLAY_SERVICE_NAME])?;
+        } else {
+            run_systemctl(&["stop", SERVICE_NAME])?;
+        }
     }
-
-    // Stopping the unit is not proof the daemon is gone — an lct launched
-    // outside systemd survives `systemctl stop` and keeps enforcing.
-    let leftovers = kill_leftover_daemons();
-    if leftovers.is_empty() {
-        println!("Service stopped; no lct daemon is running.");
+    if daemon_running() {
+        println!(
+            "Warning: an lct daemon is still running, started outside the service \
+(for example by hand in a terminal). It was not stopped; stop it where it was started."
+        );
     } else {
-        let list = leftovers
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!("Warning: an lct daemon is still running (pid {list}) and could not be killed.");
+        println!("Service stopped; no lct daemon is running.");
     }
 
     if service_path().exists() {
@@ -2200,49 +2346,20 @@ Use \"Enable/disable autostart service\" to turn that off."
     Ok(())
 }
 
-/// Kill any lct daemon owned by this user, whether or not systemd started it.
-/// Returns the PIDs that survived (empty when everything is dead).
-fn kill_leftover_daemons() -> Vec<u32> {
-    let mut pids = pgrep_own("lct");
-
-    for signal in ["-TERM", "-KILL"] {
-        if pids.is_empty() {
-            break;
-        }
-        for pid in &pids {
-            let _ = Command::new("kill")
-                .args([signal, &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        thread::sleep(Duration::from_millis(800));
-        pids = pgrep_own("lct");
-    }
-
-    pids
+/// True while an `lct` daemon for this HOME runs (it holds its instance
+/// lock), however it was started.
+fn daemon_running() -> bool {
+    lct_common::instance::is_running(&paths().instance_lock)
 }
 
-/// PIDs of processes with exactly this name belonging to the current user.
-fn pgrep_own(name: &str) -> Vec<u32> {
-    let mut command = Command::new("pgrep");
-    command.args(["-x", name]);
-    if let Ok(user) = std::env::var("USER") {
-        command.args(["-u", &user]);
-    }
-
-    command
+fn unit_active(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", unit])
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .map(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter_map(|line| line.trim().parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn run_systemctl(args: &[&str]) -> Result<()> {
@@ -2259,137 +2376,18 @@ fn run_systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn sync_overlay_autostart(cfg: &Config) -> Result<()> {
-    if !service_path().exists() {
-        return Ok(());
-    }
-
-    if cfg.overlay.enabled {
-        install_overlay_autostart(cfg)
-    } else {
-        remove_overlay_autostart()
-    }
-}
-
-fn install_overlay_autostart(cfg: &Config) -> Result<()> {
-    fs::create_dir_all(autostart_dir()).context("Failed to create XDG autostart directory")?;
-
-    let bin = find_binary("timer-overlay");
-    let exec = [
-        quote_desktop_arg(&bin),
-        "--state-file".to_string(),
-        quote_desktop_arg(&paths().state.to_string_lossy()),
-        "--position".to_string(),
-        quote_desktop_arg(&cfg.overlay.position),
-    ]
-    .join(" ");
-
-    let desktop_content = format!(
-        r#"[Desktop Entry]
-Type=Application
-Name=Limit Computer Time Overlay
-Comment=Countdown overlay for Limit Computer Time
-Exec={exec}
-Terminal=false
-Hidden=false
-NoDisplay=true
-X-KDE-autostart-after=panel
-"#
-    );
-
-    fs::write(overlay_desktop_path(), desktop_content)
-        .context("Failed to write overlay autostart desktop entry")
-}
-
-fn start_overlay_now(cfg: &Config) -> Result<()> {
-    if !cfg.overlay.enabled {
-        return Ok(());
-    }
-
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        println!(
-            "Overlay autostart installed, but no WAYLAND_DISPLAY is present in this shell. \
-Start it from a Plasma terminal now, or log out and back in to let Plasma start it."
-        );
-        return Ok(());
-    }
-
-    stop_overlay_now()?;
-
-    let bin = find_binary("timer-overlay");
-    let child = Command::new(&bin)
-        .arg("--state-file")
-        .arg(&paths().state)
-        .arg("--position")
-        .arg(&cfg.overlay.position)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("Failed to start timer-overlay now ({bin})"))?;
-
-    fs::create_dir_all(&paths().config_dir).context("Failed to create config directory")?;
-    fs::write(&paths().overlay_pid, child.id().to_string()).context("Failed to write overlay PID")?;
-    println!("Overlay started in the current Wayland session.");
-    Ok(())
-}
-
-fn stop_overlay_now() -> Result<()> {
-    let path = &paths().overlay_pid;
-    if let Ok(pid) = fs::read_to_string(path)
-        .unwrap_or_default()
-        .trim()
-        .parse::<u32>()
-    {
-        if process_is_running(pid) {
-            let _ = Command::new("kill")
-                .arg(pid.to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-
-    let _ = Command::new("pkill")
-        .args(["-x", "timer-overlay"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = fs::remove_file(path);
-    Ok(())
-}
-
-fn process_is_running(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-fn remove_overlay_autostart() -> Result<()> {
-    let path = overlay_desktop_path();
-    if path.exists() {
-        fs::remove_file(path).context("Failed to remove overlay autostart desktop entry")?;
-    }
-    Ok(())
-}
-
-fn quote_desktop_arg(arg: &str) -> String {
+/// One argument of a unit's `ExecStart=`: quoted when it has anything but
+/// plain path characters, with `%` and `$` escaped so systemd takes them
+/// literally.
+fn unit_quote(arg: &str) -> String {
+    let literal = arg.replace('%', "%%").replace('$', "$$");
     if arg
         .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | ':'))
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | ':' | '+'))
     {
-        return arg.to_string();
+        return literal;
     }
-
-    let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    format!("\"{}\"", literal.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 #[cfg(test)]
@@ -2513,7 +2511,7 @@ max_stint_minutes = 60
         }
     }
 
-    /// The 28 actions of the v4 flat menu plus the three new ones.
+    /// The 28 actions of the v4 flat menu plus the three v5 ones.
     const EXPECTED_ACTIONS: [&str; 31] = [
         "Have a break now",
         "Set daily time budget",
@@ -2562,12 +2560,14 @@ max_stint_minutes = 60
     }
 
     #[test]
-    fn top_level_is_short_and_in_order() {
+    fn top_level_starts_with_stop_then_start_service() {
         let top = shown_labels(MENU, true);
-        assert!(top.len() <= 10, "{top:?}");
+        assert!(top.len() <= 12, "{top:?}");
         assert_eq!(
             top,
             [
+                "Stop service now",
+                "Start service now",
                 "Have a break now",
                 "Cancel break",
                 "Limits >",
@@ -2621,6 +2621,47 @@ max_stint_minutes = 60
         );
         assert_eq!(group("Tests"), ["Test time alert now", "Test alarm now", "Test lock now"]);
         assert_eq!(group("Password"), ["Set/change password", "Remove password"]);
+        assert_eq!(group("Service"), ["Enable/disable autostart service"]);
+    }
+
+    /// systemd owns both processes: the overlay stops with the daemon
+    /// (`PartOf=`), starts with it, and needs a Wayland session.
+    #[test]
+    fn units_tie_the_overlay_to_the_daemon() {
+        let daemon = daemon_unit("/opt/lct dir/lct");
+        assert!(daemon.contains("ExecStart=\"/opt/lct dir/lct\"\n"), "{daemon}");
+        assert!(daemon.contains("WantedBy=default.target\n"), "{daemon}");
+        // Nothing else of the session is pulled in or ordered after it.
+        assert!(!daemon.contains("Requires=") && !daemon.contains("BindsTo="), "{daemon}");
+        assert!(!daemon.contains("KillMode="), "{daemon}");
+
+        let overlay = overlay_unit("/usr/bin/timer-overlay", Path::new("/home/k/.config/lct/state.json"), "top-left");
+        for line in [
+            "PartOf=lct.service graphical-session.target\n",
+            "ConditionEnvironment=WAYLAND_DISPLAY\n",
+            "ExecStart=/usr/bin/timer-overlay --state-file /home/k/.config/lct/state.json --position top-left\n",
+            "WantedBy=lct.service xdg-desktop-autostart.target\n",
+        ] {
+            assert!(overlay.contains(line), "{line:?} missing:\n{overlay}");
+        }
+        assert!(!overlay.contains("Requires=") && !overlay.contains("BindsTo="), "{overlay}");
+    }
+
+    #[test]
+    fn unit_arguments_are_quoted_and_escaped() {
+        assert_eq!(unit_quote("/usr/bin/lct"), "/usr/bin/lct");
+        assert_eq!(unit_quote("/a b/c"), "\"/a b/c\"");
+        assert_eq!(unit_quote("/x/100%/$HOME"), "\"/x/100%%/$$HOME\"");
+        assert_eq!(unit_quote("/q\"uote"), "\"/q\\\"uote\"");
+    }
+
+    #[test]
+    fn status_line_says_running_or_stopped() {
+        let state: State = serde_json::from_str(r#"{"date":"2026-12-05","remaining_seconds":60}"#).unwrap();
+        assert!(status_line(Some(&state), true, "b").starts_with("Status: Service (running) | 00:01:00 left today"));
+        assert_eq!(status_line(Some(&state), false, "b"), "Status: Service (stopped) | b");
+        assert_eq!(status_line(None, false, "b"), "Status: Service (stopped) | b");
+        assert_eq!(status_line(None, true, "b"), "Status: Service (running) | starting | b");
     }
 
     #[test]
@@ -2671,6 +2712,7 @@ max_stint_minutes = 60
     #[test]
     fn menu_actions_carry_the_menu_password_to_the_daemon() {
         use lct_common::request::drain;
+        use std::thread;
         use std::time::Duration;
 
         let home = lct_common::testutil::TempDir::new("tui-menu-gate");
@@ -2747,17 +2789,16 @@ max_stint_minutes = 60
         state.remaining_seconds = 3600;
         assert_eq!(
             status_line(Some(&state), true, "browsers enabled"),
-            "Status: 01:00:00 left today | no break | browsers enabled"
+            "Status: Service (running) | 01:00:00 left today | no break | browsers enabled"
         );
         state.extra_seconds = 1800;
         state.on_break = true;
         state.break_remaining_seconds = 600;
         assert_eq!(
             status_line(Some(&state), true, "browsers paused (until enabled)"),
-            "Status: 01:00:00 left today (incl. 30m extra) | on break, 00:10:00 to go | browsers paused (until enabled)"
+            "Status: Service (running) | 01:00:00 left today (incl. 30m extra) | on break, 00:10:00 to go | browsers paused (until enabled)"
         );
-        assert!(status_line(Some(&state), false, "x").contains("daemon not running"));
-        assert!(status_line(None, true, "x").contains("daemon not running"));
+        assert!(status_line(Some(&state), false, "x").contains("Service (stopped)"));
     }
 
 

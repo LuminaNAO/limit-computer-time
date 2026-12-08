@@ -1,4 +1,4 @@
-# Code review: limit-computer-time workspace (v3 + browser-gate merge)
+# Code review: limit-computer-time workspace (v3 + browser-gate merge, through v8)
 
 Scope: `lct`, `limit-computer-time-tui`, `browser-gate`, `timer-overlay`, README, PKGBUILD.
 Base: `browser-gate-merge` @ 03b8132. Every crate was read end to end.
@@ -246,12 +246,12 @@ of these run as that user.
 | `--youtube-status`, YouTube line in the settings | reads the same files | no | world-readable normally; an unreadable file shows "unknown" |
 | Have a break now, Cancel break, Add extra time today, Reset today's usage, `--break`, `--cancel-break`, `--add-minutes`, `--reset-today` | request file in `~/.config/lct/requests/`, read `state.json` | no | user files; the user's own daemon applies them |
 | Limits, grace and stint settings, overlay position, audio cues | `~/.config/lct/config.toml` | no | user file |
-| Enable/disable overlay | config, `~/.config/autostart/lct-overlay.desktop`, kills own `timer-overlay` | no | user autostart, own process |
+| Enable/disable overlay | config, `~/.config/systemd/user/lct-overlay.service`, `systemctl --user enable`/`disable --now` (v8) | no | user unit; systemd stops its own unit |
 | Pause browsers now / for N minutes, Enable browsers now | `~/.local/share/applications/*.desktop` overrides, `~/.config/browser-gate/` (via browser-gate); reads `/usr/share/applications` | no | user-level launcher overrides by design (no root, survive upgrades) |
 | Enable/disable browser lock, Set browser lock behaviour, Set browser list | config, `~/.config/systemd/user/browser-gate-lock.service`, `systemctl --user` | no | user unit, user manager |
 | Install/update lock screen timer, Remove lock screen timer | copies `/usr/share/plasma/shells/org.kde.plasma.desktop` (read) to `~/.local/share/plasma/shells/`, `~/.config/environment.d/lct.conf`, `kbuildsycoca6` | no | user-local Plasma shell override |
 | Test time alert / alarm / lock | speech, sound player, `qdbus`/`loginctl lock-session` in the user session | no | user session; under root they would miss the session |
-| Enable/disable autostart, Start/Stop service now | `~/.config/systemd/user/lct.service`, `systemctl --user`, `pgrep -u $USER`/`kill` own `lct` | no | user unit and own processes; root would act on root's user manager |
+| Enable/disable autostart, Start/Stop service now | `~/.config/systemd/user/lct.service` and `lct-overlay.service`, `systemctl --user` only (v8: no `pgrep`/`kill`) | no | user units; root would act on root's user manager |
 | Set/change password, Remove password, `--set-password`, `--unset-password` | `~/.config/lct/password` | no | user file. If an earlier run under sudo left it root-owned, the error says `sudo chown -R "$USER": ~/.config/lct`; LCT does not elevate for the user's own files (that would leave more root-owned files) |
 | `--status`, `--help`, `--version`, dependency check | reads state/config, `ldconfig -p` | no | read only |
 | `browser-gate` (all commands) | user launcher overrides and state | no | user files |
@@ -372,3 +372,159 @@ still passes).
   installed known browsers with the listed ones ticked; CLI block/unblock
   writes and removes the Brave file; CLI status with and without Brave
   installed.
+
+
+## Added on `dev` (v8): "Stop service now" crashed the desktop
+
+Report: "Stop service now" in the TUI took down the whole Plasma Wayland
+session (wtmp shows the session ending as a crash); the installed package
+was v5.
+
+### Root cause
+
+`stop_service()` (unchanged from v5 to v7) first ran `stop_overlay_now()`:
+
+1. read `~/.config/lct/overlay.pid`;
+2. `kill -0 <pid>`: "a process with this id exists";
+3. `kill <pid>`: SIGTERM.
+
+The pid file was written by "Start service now" (the overlay started from
+the terminal) and was removed only by a later stop. It survives logout,
+reboot and a crash. Pids are reused, so after a new login that number can be
+`kwin_wayland`, `plasmashell` or anything else of the user's. `kill -0` only
+proves that *some* process has that id. SIGTERM to `kwin_wayland` ends the
+compositor, and with it the whole session.
+
+Two more things made it worse:
+
+- `kill -0` and `kill` also accept a **thread id**. Thread ids share the pid
+  space and are not listed in `/proc`, but signalling one reaches the whole
+  process. So the pid file did not even need to match a process: it could
+  hit any thread of the compositor or the shell, both of which run many
+  threads.
+- `stop_overlay_now()` then ran `pkill -x timer-overlay`, and
+  `kill_leftover_daemons()` ran `pgrep -x lct -u $USER` + `kill -TERM` /
+  `kill -KILL`. Both matched on the 15-character `comm` only, which any
+  process can set for itself.
+
+Evidence, both reproduced by hand with decoys the check itself spawned,
+never a real session process:
+
+- v7 binary, temp HOME, PATH with only `kill`, a copy of `sleep` named
+  `kwin_wayland`, and `overlay.pid` holding its pid: "Stop service now" ->
+  decoy **killed by SIGTERM**. Same setup with the v8 binary: still running.
+- A multi-threaded decoy: one of its thread ids is not in `/proc`,
+  `kill -0 <tid>` succeeds, and `kill <tid>` ends the **whole process**.
+
+Also checked, and not a cause:
+
+- `systemctl --user stop lct.service`: the unit has no `KillMode=` (default
+  control-group), so systemd stops only processes in `lct.service`'s own
+  cgroup (the daemon and what it spawned: sounds, speech, the browser-gate
+  auto-resume sleeper). No unit `Requires=`/`BindsTo=` it; its
+  `After=graphical-session.target` only orders start-up, and
+  `WantedBy=default.target` only pulls it in. In a private
+  `systemd --user` with a stand-in session unit, stopping `lct.service`
+  changed the state of `lct.service` and `lct-overlay.service` and nothing
+  else.
+- The daemon on SIGTERM: Rust's default action, the process just ends. It
+  has no signal handler and no exit path that locks, logs out or closes
+  browsers. Locking happens only in its loop on expiry, break and early
+  start.
+- `browser-gate-lock.service` (`Before=graphical-session.target`,
+  `WantedBy=graphical-session-pre.target`): a oneshot with no dependency on
+  `lct.service`. Stopping `lct.service` does not touch it, and stopping it
+  (`RemainAfterExit=yes`, no `ExecStop=`) runs nothing.
+
+### Fix: systemd owns both processes, and LCT never signals a process
+
+- The overlay is a systemd user unit, `lct-overlay.service`:
+  `PartOf=lct.service graphical-session.target`,
+  `WantedBy=lct.service xdg-desktop-autostart.target`,
+  `ConditionEnvironment=WAYLAND_DISPLAY`. It starts and stops with the
+  daemon and with the session. Without a Wayland session (SSH only) it is
+  skipped, not failed.
+- "Stop service now" is `systemctl --user stop lct.service
+  lct-overlay.service` and nothing else. A daemon started by hand outside the
+  unit is reported, not killed.
+- "Start service now" writes both units (sibling binaries of this TUI),
+  enables them, `systemctl --user start` both, and waits for the daemon's
+  lock.
+- "Is the daemon running" comes from the daemon's own `flock` on
+  `~/.config/lct/lct.lock` (`lct_common::instance`). The kernel releases it
+  when the process ends, so it cannot go stale and needs no pid. The menu
+  status line shows `Service (running)` / `Service (stopped)` from it.
+- Removed: `overlay.pid` (`Paths::overlay_pid`), `stop_overlay_now`,
+  `process_is_running`, `kill_leftover_daemons`, `pgrep_own`, the overlay
+  XDG autostart entry and the TUI's direct spawn of the overlay.
+- Upgrade from v7 with no manual step: when the menu opens and finds
+  `lct.service` without `lct-overlay.service`, it writes the units, stops
+  the overlay v7 started from autostart through **its systemd unit**
+  (`app-lct\x2doverlay@autostart.service`, generated by
+  systemd-xdg-autostart-generator; systemd stops only its own cgroup), and
+  deletes `~/.config/autostart/lct-overlay.desktop` and `overlay.pid`. A
+  stale pid file is never read, only deleted.
+
+### Every kill / pkill / pgrep / signal path (v8)
+
+Searched: `kill`, `pkill`, `pgrep`, `signal`, `SIG`, `pidfd`, `.pid`,
+`killall`, `Command::new` across all crates, tests and scripts.
+
+| where | what | safe because |
+|-------|------|--------------|
+| TUI Stop service now | `systemctl --user stop lct.service lct-overlay.service` | systemd stops only the cgroups of its own two units; no pid or name from us |
+| TUI Enable/disable overlay (off) | `systemctl --user disable --now lct-overlay.service` | same, one unit |
+| TUI Set overlay position | `systemctl --user try-restart lct-overlay.service` | same; restarts only if running |
+| TUI Enable/disable autostart (off) | `systemctl --user disable --now` each of the two units | same |
+| TUI browser lock off | `systemctl --user disable --now browser-gate-lock.service` (unchanged) | oneshot, nothing running; no ExecStop |
+| TUI v7 upgrade | `systemctl --user stop app-lct\x2doverlay@autostart.service` | only the unit systemd generated from our own autostart file; run only while that file exists |
+| browser-gate closing paused browsers (`Gate::close`, default `procs::terminate_own`) | SIGTERM through `pidfd_send_signal` | `/proc` listing only (no thread ids); real **and** effective uid == ours; `Tgid == pid`; `comm` **and** the executable's file name both exactly the table's process name (`firefox`, `chromium`, `chrome`, `brave`); pidfd opened first and identity checked again through it, so a reused pid is never hit. Replaces `pkill -TERM -x <name>`, which matched `comm` alone and any uid it could signal |
+| `lct` daemon | none | no signals, no kill; on SIGTERM it just ends |
+| `timer-overlay` | none | ignores the window close request; no signals |
+| Tests: `Child::kill()` in `daemon.rs`, `daemon_cli.rs`, `sudo_cli.rs`, `service_cli.rs`, `click_through.rs` | SIGKILL through the `Child` handle | only children the test itself spawned, by handle, never by pid or name |
+| Tests: `procs` unit tests | `terminate_own` on unique names (`lct<tag><pid>`) | the name is unique to the test run; decoys are the test's own copies of `sleep` |
+
+No `pkill`, `pgrep`, `killall` or `kill` program is run by any binary any
+more, and no file holds a pid.
+
+### Tests
+
+- `lct_common::procs`: the named decoy of this user is closed with SIGTERM
+  and a differently named one is not; a process that only renamed its
+  `comm`, and a thread that carries the name inside another process, are
+  never matched; empty, path and over-long names match nothing; a thread
+  id passed as a pid is never signalled.
+- `lct_common::instance`: the lock says running while held and stopped once
+  dropped; a second daemon is refused; probing does not keep the lock.
+- TUI `service_cli.rs` (pty, temp HOME, a logging stand-in `systemctl` on
+  PATH, nothing reaches a real user manager): a v7 install with a stale
+  `overlay.pid` holding the pid of a decoy `kwin_wayland`, next to decoys
+  `plasmashell`, `timer-overlay`, `lct` and a real hand-started `lct`
+  daemon. The menu moves the install to the v8 units, "Stop service now"
+  runs exactly `systemctl --user stop lct.service lct-overlay.service`,
+  reports the hand-started daemon, and **every process stays alive**. Start
+  service installs both units with sibling binaries and runs only
+  `systemctl` (enable, start).
+- TUI unit tests: Stop service and Start service are the first two top-level
+  entries and appear nowhere else (each action reachable exactly once); the
+  Service submenu keeps only the autostart toggle; the unit texts
+  (`PartOf=`, `WantedBy=`, condition, no `Requires=`/`BindsTo=`/`KillMode=`
+  on the daemon); `ExecStart=` quoting (`%`, `$`, spaces, quotes); the status
+  line says running or stopped.
+- Manual, real systemd (not in the test suite): a private
+  `systemd --user` in a delegated scope (own runtime dir, temp HOME) and a
+  headless sway as the compositor. Start service makes both units active
+  (`lct`, `timer-overlay` as their main pids); Stop service makes both
+  inactive with both pids gone, while the sway compositor and decoys named
+  `kwin_wayland`, `plasmashell`, `timer-overlay` and `lct` live on, and the
+  v7 files are gone. Without `WAYLAND_DISPLAY` the overlay unit is skipped
+  (condition) and the TUI says so.
+
+### Known limit
+
+The overlay comes up at login through `xdg-desktop-autostart.target`, which
+Plasma 6 starts in its default systemd-managed session. A Plasma session
+started without systemd (`systemdBoot=false`) never starts that target, so
+there the overlay appears only once "Start service now" is run from inside
+the session.
+
